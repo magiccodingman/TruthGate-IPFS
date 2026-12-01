@@ -112,7 +112,8 @@ public static class IpfsEndpoints
         var cache = context.RequestServices.GetRequiredService<IMemoryCache>();
         const string key = "TruthGate:trusted-webui-cid";
         if (cache.TryGetValue<string>(key, out var cid)) return cid;
-        cid = await IpfsIntrospection.TryGetWebUiCidAsync("http://127.0.0.1:5001/webui", clients, context.RequestAborted);
+        // Kubo redirects /webui to /webui/ before advertising the Web UI CID.
+        cid = await IpfsIntrospection.TryGetWebUiCidAsync("http://127.0.0.1:5001/webui/", clients, context.RequestAborted);
         if (cid is not null) cache.Set(key, cid, TimeSpan.FromMinutes(5));
         return cid;
     }

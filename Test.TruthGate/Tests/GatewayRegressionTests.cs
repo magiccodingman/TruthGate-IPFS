@@ -59,6 +59,7 @@ public sealed class GatewayRegressionTests
         context.Request.Body = new NonSeekableReadStream(bytes);
         context.Request.ContentLength = null;
         context.Request.Headers.Cookie = "session=secret";
+        context.Request.Headers.UserAgent = "Mozilla/5.0";
         context.Request.Headers.Authorization = "Bearer secret";
         context.Request.Headers["X-Admin-Key"] = "secret";
         context.Request.Headers["Connection"] = "X-Hop";
@@ -68,6 +69,7 @@ public sealed class GatewayRegressionTests
         {
             Assert.NotNull(request.Content);
             Assert.Null(request.Content.Headers.ContentLength);
+            Assert.Equal("TruthGate", request.Headers.UserAgent.ToString());
             Assert.False(request.Headers.Contains("Cookie"));
             Assert.False(request.Headers.Contains("Authorization"));
             Assert.False(request.Headers.Contains("X-Admin-Key"));
@@ -369,7 +371,7 @@ public sealed class GatewayRegressionTests
         Task.FromResult(new HttpResponseMessage((HttpStatusCode)status) { Content = new StringContent(body, Encoding.UTF8, type) });
     private static Clients WebUiClients() => new((request, _) =>
     {
-        if (request.RequestUri!.AbsolutePath == "/webui")
+        if (request.RequestUri!.AbsolutePath == "/webui/")
         {
             var response = new HttpResponseMessage(HttpStatusCode.Found) { Content = new StringContent("") };
             response.Headers.Location = new Uri($"/ipfs/{Cid}/", UriKind.Relative);

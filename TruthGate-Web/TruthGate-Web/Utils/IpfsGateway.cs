@@ -574,9 +574,14 @@ namespace TruthGate_Web.Utils
             var connectionHeaders = context.Request.Headers.Connection.ToString()
                 .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var isKuboRpc = context.Request.Path.StartsWithSegments("/api/v0", StringComparison.OrdinalIgnoreCase);
+            // TruthGate validates browser requests at its own boundary. Kubo sees a
+            // server-to-server RPC without the browser's Origin or Referer.
+            if (isKuboRpc) request.Headers.UserAgent.ParseAdd("TruthGate");
             foreach (var header in context.Request.Headers)
             {
-                if (header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
+                if ((isKuboRpc && header.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)) ||
+                    header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
                     header.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
                     IsHopByHopHeader(header.Key) || connectionHeaders.Contains(header.Key) || IsCredentialHeader(header.Key)) continue;
                 if (!forwardConditionals && (header.Key.StartsWith("If-", StringComparison.OrdinalIgnoreCase) ||

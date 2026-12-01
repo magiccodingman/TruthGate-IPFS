@@ -80,6 +80,16 @@ The .NET package references move from 10.0.10 to 10.0.15, with SQLitePCLRaw 2.1.
 
 Key validation is performed once per request and checks the rotating internal key before expensive configured hashes. Configuration readers deserialize a detached immutable snapshot outside the writer lock instead of repeatedly serializing the live graph. TLS contexts are cached rather than rebuilt for every handshake. Publication uses one final site CID after content mutation. Rate history and publication admission/history are bounded. These are structural improvements; this branch does not claim production throughput or memory benchmarks.
 
+## Independent loopback acceptance
+
+The starting draft revision was `24cae7722d0d5d13aee79da58dc9a93ad3903df0`. The two follow-up fixes address real Kubo 0.42.0 behavior. TruthGate identifies the WebUI CID through Kubo's canonical `/webui/` endpoint. The management RPC proxy sends its own user agent after applying TruthGate's authentication and browser request checks.
+
+- **Build and regression tests.** Release builds, both test suites (130 tests total), the Kubo settings Boolean matrix, and the production-mode publish passed locally.
+- **Browser and gateway.** Chrome signed in and out, loaded Blazor assets, and listed files via cookie-authenticated Kubo RPC. Raw IPFS navigation redirected to a separate HTTPS origin that served the fixture. Kubo WebUI 4.12.0 loaded 22 JavaScript responses, connected to the isolated node, and completed normal RPC calls. A file-directory creation sent through the WebUI's injected browser adapter returned HTTP 200.
+- **TLS.** A separate OpenSSL process trusted only the local fixture root and verified the app's persisted intermediate chain and management hostname after restart.
+- **Interrupted publish.** A loopback relay held Kubo's successful IPNS response. TruthGate was killed with its journal at `Running`, `Prepared`, and `PublishAttempted`. The restarted app completed the same job on attempt two, with unchanged desired CIDs and completed staging cleanup. The old and new site roots remained recursively pinned, the mapped site served the recovered release, and a second isolated Kubo peer fetched its immutable index.
+- **Bounded upload.** A 64 MiB browser multipart upload through the loopback relay returned HTTP 202 after 20.7 seconds and reached `Succeeded` about 1.5 seconds later. The sampled app RSS was 137 MiB at the start of browser automation and peaked at 238 MiB. This sample includes browser-management requests and publication work and represents one local fixture.
+
 ## Acceptance work for the next reviewer
 
 The automated suites use real local TLS, SQLite and ASP.NET middleware, with a deterministic HTTP implementation of Kubo for failure injection. They do not replace an appliance run with real Kubo, browsers, ACME and multiple external peers. Review the following on this branch before merging/deploying:
