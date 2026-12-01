@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Authentication.Cookies;
 using TruthGate_Web.Components;
 using TruthGate_Web.Extensions;
 using TruthGate_Web.Configuration;
@@ -7,6 +7,8 @@ using TruthGate_Web.Endpoints;
 using Microsoft.AspNetCore.HttpOverrides;
 using System.Runtime.ConstrainedExecution;
 using System.Net;
+using System.Net.Security;
+using Microsoft.AspNetCore.Components.Authorization;
 using TruthGate_Web.Utils;
 using MudBlazor.Services;
 using Blazored.LocalStorage;
@@ -42,7 +44,8 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<ApiKeyService>());
 
 
 builder.Services.AddServerSideBlazor()
-    .AddCircuitOptions(o => o.DetailedErrors = true);
+    .AddCircuitOptions(o => o.DetailedErrors = builder.Environment.IsDevelopment());
+builder.Services.AddScoped<AuthenticationStateProvider, ConfigRevalidatingAuthenticationStateProvider>();
 
 builder.Services.AddSingleton<IConfigService, ConfigService>();
 
@@ -82,6 +85,8 @@ builder.Services.AddSingleton<IIpnsUpdateService, IpnsUpdateWorker>();
 builder.Services.AddHostedService(sp => (IpnsUpdateWorker)sp.GetRequiredService<IIpnsUpdateService>());
 
 
+builder.Services.Configure<PublishQueueOptions>(builder.Configuration.GetSection("Publishing"));
+builder.Services.AddSingleton<IPublishJobStore, FilePublishJobStore>();
 builder.Services.AddSingleton<IPublishQueue, PublishQueue>();
 builder.Services.AddHostedService(sp => (PublishQueue)sp.GetRequiredService<IPublishQueue>());
 
@@ -103,8 +108,14 @@ builder.Services.AddBlazoredLocalStorage();
 builder.Services.AddControllers();
 
 builder.Services.AddScoped<ITruthGatePublishService, TruthGatePublishService>();
+builder.Services.AddSingleton<IAcmeChallengeStore, MemoryChallengeStore>();
+builder.Services.Configure<FormOptions>(o =>
+{
+    o.MultipartBodyLengthLimit = long.MaxValue;
+    o.MemoryBufferThreshold = 64 * 1024;
+});
 
-if (!builder.Environment.IsDevelopment())
+if (!builder.Environment.IsDevelopment() && !builder.Environment.IsEnvironment("Testing"))
 {
     // === env & dirs ===
     var certDir = Environment.GetEnvironmentVariable("TRUTHGATE_CERT_PATH");
@@ -140,7 +151,6 @@ if (!builder.Environment.IsDevelopment())
         ipAddresses: discoveredIps);
 
     // === DI: NO FLUFFYSPOON HERE ===
-    builder.Services.AddSingleton<IConfigService, ConfigService>();
     builder.Services.AddSingleton(new SelfSignedCertCache(selfSignedCert));
 
     var acmeStaging =
@@ -150,7 +160,6 @@ if (!builder.Environment.IsDevelopment())
 
     builder.Services.AddSingleton<ICertificateStore>(sp => new FileCertStore(certDir, acmeStaging));
 
-    builder.Services.AddSingleton<IAcmeChallengeStore, MemoryChallengeStore>();
 
 
 
@@ -170,32 +179,11 @@ if (!builder.Environment.IsDevelopment())
         sp.GetRequiredService<ICertificateStore>(),
         sp.GetRequiredService<IAcmeIssuer>(),
         sp.GetRequiredService<IConfigService>(),
-        sp.GetRequiredService<ILogger<LiveCertProvider>>()));
+        sp.GetRequiredService<ILogger<LiveCertProvider>>(),
+        managementHosts: sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<GatewaySecurityOptions>>().Value.ManagementHosts));
 
-
-    builder.Services.Configure<FormOptions>(o =>
-    {
-        // Allow *many* files/fields
-        o.ValueCountLimit = int.MaxValue;               // number of keys/fields in a form
-        o.MultipartBodyLengthLimit = long.MaxValue;     // total body size across all parts
-        o.MultipartHeadersCountLimit = int.MaxValue;
-        o.MultipartHeadersLengthLimit = int.MaxValue;
-        o.MemoryBufferThreshold = int.MaxValue;         // push buffering threshold way up
-        o.ValueLengthLimit = int.MaxValue;              // length of each individual form value
-        o.KeyLengthLimit = int.MaxValue;                // length of each field name
-    });
 
     builder.Services.AddHostedService<ConfigWatchAndIssueService>();
-
-    builder.Services.AddCors(options =>
-    {
-        options.AddPolicy("TruthGatePublic", policy =>
-            policy
-                .AllowAnyOrigin()
-                .AllowAnyMethod()
-                .AllowAnyHeader()
-        );
-    });
 
     // === Kestrel ===
     builder.WebHost.ConfigureKestrel(options =>
@@ -205,50 +193,16 @@ if (!builder.Environment.IsDevelopment())
 
         options.ListenAnyIP(443, lo =>
         {
-            lo.UseHttps(new HttpsConnectionAdapterOptions
+            lo.UseHttps(new TlsHandshakeCallbackOptions
             {
-                ServerCertificateSelector = (ctx, sniRaw) =>
-                {
-                    var live = lo.ApplicationServices.GetRequiredService<LiveCertProvider>();
-                    var fallback = live.GetSelfSigned();
-                    var sni = sniRaw?.Trim()?.ToLowerInvariant();
-
-                    if (string.IsNullOrWhiteSpace(sni) || IPAddress.TryParse(sni, out _))
-                        return fallback;
-
-                    // --- normalize SNI ---
-                    if (sni.EndsWith(".")) sni = sni[..^1]; // strip trailing dot
-                    try
+                OnConnection = context => new ValueTask<SslServerAuthenticationOptions>(
+                    new SslServerAuthenticationOptions
                     {
-                        sni = new System.Globalization.IdnMapping().GetAscii(sni);
-                    }
-                    catch
-                    {
-                        // best-effort: leave as-is if normalization fails
-                    }
-
-                    var decision = live.DecideForHostIncludingStarish(sni);
-                    switch (decision.Kind)
-                    {
-                        case SslDecisionKind.SelfSigned:
-                        case SslDecisionKind.NoneFailTls:
-                            return fallback;
-
-                        case SslDecisionKind.RealIfPresent:
-                            {
-                                var issued = live.TryLoadIssued(sni); // exact host (star-ish)
-                                if (issued is not null) return issued;
-
-                                if (!live.IsInFlight(sni))
-                                    live.TryQueueIssueIfMissing(sni);
-
-                                return fallback;
-                            }
-
-                        default:
-                            return fallback;
-                    }
-                }
+                        ServerCertificateContext = lo.ApplicationServices
+                            .GetRequiredService<LiveCertProvider>()
+                            .GetServerCertificateContext(context.ClientHelloInfo.ServerName),
+                        ApplicationProtocols = [SslApplicationProtocol.Http2, SslApplicationProtocol.Http11]
+                    })
             });
         });
 
@@ -267,16 +221,6 @@ app.Logger.LogInformation("ContentRoot: {cr}", app.Environment.ContentRootPath);
 app.Logger.LogInformation("WebRoot:     {wr}", app.Environment.WebRootPath);
 app.Logger.LogInformation("BaseDir:     {bd}", AppContext.BaseDirectory);
 
-app.UseCors(cors => cors
-.AllowAnyMethod()
-.AllowAnyHeader()
-.SetIsOriginAllowed(origin => true)
-.AllowCredentials()
-.WithExposedHeaders("Grpc-Status", "Grpc-Message", "Grpc-Encoding", "Grpc-Accept-Encoding")
-);
-
-app.UseCors("TruthGatePublic");
-
 app.UseForwardedHeaders(new ForwardedHeadersOptions
 {
     ForwardedHeaders = ForwardedHeaders.XForwardedFor |
@@ -284,36 +228,33 @@ app.UseForwardedHeaders(new ForwardedHeadersOptions
                        ForwardedHeaders.XForwardedHost
 });
 
-// Pipeline
+// Endpoint metadata and authenticated identity must exist before either limiter.
 app.UseStandardErrorPipeline();
-
-app.UseGatewayRateProtection();
-
-// Auth
+app.UseRouting();
+app.UseCors(); // Only explicitly annotated public metadata endpoints enable cross-origin reads.
 app.UseAuthentication();
+app.UseApiKeyAuthentication();
+app.UseManagementBoundary();
+app.UseGatewayRateProtection();
+app.UseTruthGateRateLimiter();
+// Mapped sites serve their content before management component authorization is evaluated.
+app.UseDomainGateway();
 app.UseAuthorization();
 app.UseAntiforgery();
-
-app.UseTruthGateRateLimiter();
-
-app.MapControllers().RequireCors("TruthGatePublic"); ;
-
-// Domain to IPFS gateway (host-mapped, SPA fallback logic, etc.)
-app.UseDomainGateway();
-
-// Force auth for non-mapped domains (your guard)
 app.UseNonMappedDomainAuthGuard();
 
+app.MapControllers();
 
 // Static + components
 if (!app.Environment.IsEnvironment("Testing"))
 {
-    app.MapStaticAssets();
+    app.MapStaticAssets().AllowAnonymous();
 }
 app.MapRazorComponents<App>()
     .AddInteractiveServerRenderMode()
     .AddInteractiveWebAssemblyRenderMode()
-    .AddAdditionalAssemblies(typeof(TruthGate_Web.Client._Imports).Assembly);
+    .AddAdditionalAssemblies(typeof(TruthGate_Web.Client._Imports).Assembly)
+    .RequireAuthorization();
 
 // Endpoints
 app.MapTruthGateAuthEndpoints();
@@ -326,6 +267,7 @@ using (var scope = app.Services.CreateScope())
     var dbf = scope.ServiceProvider.GetRequiredService<IDbContextFactory<RateLimiterDbContext>>();
     await using var db = await dbf.CreateDbContextAsync();
     await db.Database.MigrateAsync();
+    await ((RateLimiterService)scope.ServiceProvider.GetRequiredService<IRateLimiterService>()).InitializeAsync();
 }
 
 app.Run();

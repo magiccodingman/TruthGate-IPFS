@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -22,23 +22,7 @@ namespace TruthGate_Web.Utils
             var norm = IpfsGateway.NormalizeMfs(mfsPath);
             var rest = $"/api/v0/files/rm?arg={Uri.EscapeDataString(norm)}&recursive=true";
             using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, http, keys, method: "POST", ct: ct);
-            // ignore non-2xx; path may not exist
-            InvalidateMfsPath(norm);
-        }
-
-        // Safe mkdir + invalidate
-        public static async Task FilesMkdirAsync(
-            string mfsPath, IHttpClientFactory http, IApiKeyProvider keys, CancellationToken ct = default)
-        {
-            var norm = IpfsGateway.NormalizeMfs(mfsPath);
-            var rest = $"/api/v0/files/mkdir?arg={Uri.EscapeDataString(norm)}&parents=true";
-            using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, http, keys, method: "POST", ct: ct);
-            if (!res.IsSuccessStatusCode)
-            {
-                var body = await res.Content.ReadAsStringAsync(ct);
-                if (!body.Contains("file already exists", StringComparison.OrdinalIgnoreCase))
-                    res.EnsureSuccessStatusCode();
-            }
+            await EnsureSuccessOrMissingAsync(res, ct);
             InvalidateMfsPath(norm);
         }
 
@@ -95,12 +79,13 @@ namespace TruthGate_Web.Utils
 
         // Create key if missing. type=ed25519.
         public static async Task<(string Name, string Id)> EnsureKeyAsync(
-            string keyName, IHttpClientFactory http, IApiKeyProvider keys)
+            string keyName, IHttpClientFactory http, IApiKeyProvider keys, CancellationToken ct = default)
         {
             // /api/v0/key/list — if exists, return
-            using (var list = await ApiProxyEndpoints.SendProxyApiRequest("/api/v0/key/list", http, keys))
+            using (var list = await ApiProxyEndpoints.SendProxyApiRequest("/api/v0/key/list", http, keys, ct: ct))
             {
-                var json = await list.Content.ReadAsStringAsync();
+                list.EnsureSuccessStatusCode();
+                var json = await list.Content.ReadAsStringAsync(ct);
                 using var doc = JsonDocument.Parse(json);
                 if (doc.RootElement.TryGetProperty("Keys", out var arr) && arr.ValueKind == JsonValueKind.Array)
                 {
@@ -114,9 +99,9 @@ namespace TruthGate_Web.Utils
 
             // /api/v0/key/gen?arg=<name>&type=ed25519
             var gen = $"/api/v0/key/gen?arg={Uri.EscapeDataString(keyName)}&type=ed25519";
-            using var res = await ApiProxyEndpoints.SendProxyApiRequest(gen, http, keys);
+            using var res = await ApiProxyEndpoints.SendProxyApiRequest(gen, http, keys, ct: ct);
             res.EnsureSuccessStatusCode();
-            var js = await res.Content.ReadAsStringAsync();
+            var js = await res.Content.ReadAsStringAsync(ct);
             using var doc2 = JsonDocument.Parse(js);
             return (doc2.RootElement.GetProperty("Name").GetString()!, doc2.RootElement.GetProperty("Id").GetString()!);
         }
@@ -128,15 +113,15 @@ namespace TruthGate_Web.Utils
         {
             // 1) Try RPC (will 404 on vanilla Kubo)
             var rest = $"/api/v0/key/export?arg={Uri.EscapeDataString(keyName)}&password={Uri.EscapeDataString(passphrase)}";
-            using (var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, http, keys))
+            using (var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, http, keys, ct: ct))
             {
                 if (res.IsSuccessStatusCode)
-                    return await res.Content.ReadAsStringAsync();
+                    return await res.Content.ReadAsStringAsync(ct);
 
                 // If it’s anything other than 404, surface it (bad key name, auth, etc.)
                 if (res.StatusCode != System.Net.HttpStatusCode.NotFound)
                 {
-                    var body = await res.Content.ReadAsStringAsync();
+                    var body = await res.Content.ReadAsStringAsync(ct);
                     throw new InvalidOperationException($"key/export failed: {(int)res.StatusCode} {body}");
                 }
             }
@@ -198,7 +183,7 @@ namespace TruthGate_Web.Utils
                 file.Headers.ContentType = new MediaTypeHeaderValue("application/x-pem-file");
                 content.Add(file, "key", "key.pem"); // field name 'key' matches Kubo’s expectation
 
-                using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, http, keys, content);
+                using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, http, keys, content, ct: ct);
                 if (res.IsSuccessStatusCode)
                 {
                     var js = await res.Content.ReadAsStringAsync(ct);
@@ -291,7 +276,8 @@ namespace TruthGate_Web.Utils
             using var res = await ApiProxyEndpoints.SendProxyApiRequest(
                 rest, http, keys, method: "POST", ct: ct);
 
-            // Intentionally ignore non-2xx to “didn’t exist” / partial cleanup situations
+            await EnsureSuccessOrMissingAsync(res, ct);
+            InvalidateMfsPath(norm);
         }
 
 
@@ -347,10 +333,7 @@ namespace TruthGate_Web.Utils
             var parent = lastSlash > 0 ? path[..lastSlash] : "/";
             await FilesMkdirAsync(parent, http, keys, ct, parents: true);
 
-            // Replace existing file to avoid truncate edge cases
-            await FilesRmIfExistsAsync(path, http, keys, recursive: false, ct);
-
-            var rest = $"/api/v0/files/write?arg={Uri.EscapeDataString(path)}&create=true&parents=true";
+            var rest = $"/api/v0/files/write?arg={Uri.EscapeDataString(path)}&create=true&parents=true&truncate=true";
 
             // Wrap to avoid disposing the caller's stream
             var nonDisposing = new NonDisposingStream(data);
@@ -369,8 +352,9 @@ namespace TruthGate_Web.Utils
                 if (!res.IsSuccessStatusCode)
                 {
                     var body = await res.Content.ReadAsStringAsync(ct);
-                    throw new InvalidOperationException($"files/write failed '{path}' ({(int)res.StatusCode}) — {body}");
+                    throw new InvalidOperationException($"files/write failed '{path}' ({(int)res.StatusCode}) - {body}");
                 }
+                InvalidateMfsPath(path);
             }
             finally
             {
@@ -383,12 +367,13 @@ namespace TruthGate_Web.Utils
 
 
 
-        public static async Task FilesCpFromIpfsAsync(string cid, string destMfs, IHttpClientFactory http, IApiKeyProvider keys)
+        public static async Task FilesCpFromIpfsAsync(string cid, string destMfs, IHttpClientFactory http, IApiKeyProvider keys, CancellationToken ct = default)
         {
             var from = $"/ipfs/{cid}";
             var rest = $"/api/v0/files/cp?arg={Uri.EscapeDataString(from)}&arg={Uri.EscapeDataString(destMfs)}&parents=true";
-            using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, http, keys);
+            using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, http, keys, ct: ct);
             res.EnsureSuccessStatusCode();
+            InvalidateMfsPath(destMfs);
         }
 
         public static async Task<string?> FilesStatHashAsync(
@@ -401,7 +386,11 @@ namespace TruthGate_Web.Utils
             var rest = $"/api/v0/files/stat?arg={Uri.EscapeDataString(norm)}";
 
             using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, http, keys, ct: ct);
-            if (!res.IsSuccessStatusCode) return null;
+            if (!res.IsSuccessStatusCode)
+            {
+                await EnsureSuccessOrMissingAsync(res, ct);
+                return null;
+            }
 
             await using var s = await res.Content.ReadAsStreamAsync(ct);
             using var doc = await JsonDocument.ParseAsync(s, cancellationToken: ct);
@@ -412,11 +401,11 @@ namespace TruthGate_Web.Utils
         }
 
 
-        public static async Task NamePublishAsync(string keyName, string targetCid, IHttpClientFactory http, IApiKeyProvider keys)
+        public static async Task NamePublishAsync(string keyName, string targetCid, IHttpClientFactory http, IApiKeyProvider keys, CancellationToken ct = default)
         {
             // publish /ipfs/<cid> using the named key
             var rest = $"/api/v0/name/publish?arg={Uri.EscapeDataString($"/ipfs/{targetCid}")}&key={Uri.EscapeDataString(keyName)}&allow-offline=true";
-            using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, http, keys);
+            using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, http, keys, ct: ct);
             res.EnsureSuccessStatusCode();
         }
 
@@ -434,10 +423,21 @@ namespace TruthGate_Web.Utils
             if (!res.IsSuccessStatusCode)
             {
                 var body = await res.Content.ReadAsStringAsync(ct);
-                if (res.StatusCode != HttpStatusCode.Conflict &&
-                    !body.Contains("file already exists", StringComparison.OrdinalIgnoreCase))
+                if (!body.Contains("file already exists", StringComparison.OrdinalIgnoreCase))
                     res.EnsureSuccessStatusCode();
             }
+            InvalidateMfsPath(norm);
+        }
+
+        internal static async Task EnsureSuccessOrMissingAsync(HttpResponseMessage response, CancellationToken ct)
+        {
+            if (response.IsSuccessStatusCode) return;
+            var error = await response.Content.ReadAsStringAsync(ct);
+            // Kubo reports an absent MFS entry with HTTP 500; other 500s must remain errors.
+            if (response.StatusCode == HttpStatusCode.NotFound ||
+                error.Contains("file does not exist", StringComparison.OrdinalIgnoreCase) ||
+                error.Contains("no link named", StringComparison.OrdinalIgnoreCase)) return;
+            response.EnsureSuccessStatusCode();
         }
 
 

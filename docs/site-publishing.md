@@ -77,7 +77,7 @@ Always verify the immutable output before debugging a domain:
 https://YOUR_TRUTHGATE_HOST/ipfs/<CID>/
 ```
 
-An authenticated gateway request may require a login session or API key depending on the route and current configuration.
+This route requires a management login and redirects to the separate HTTPS gateway configured by `Gateway:ContentGatewayOrigin`. If no content origin is configured it returns `409`; use an independent gateway or another IPFS node for immutable content verification.
 
 From another IPFS node, a stronger validation is:
 

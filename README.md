@@ -29,9 +29,9 @@ TruthGate sits at that boundary. Kubo remains responsible for IPFS. TruthGate pr
 
 ### Accounts, sessions, and API keys
 
-TruthGate has a login-protected management portal with role-based user accounts. The first boot creates an `admin` account with a unique generated password instead of a shared default credential. Additional users and password changes are managed from the portal.
+TruthGate has a login-protected management portal with administrative user accounts. The first boot creates an `admin` account with a unique generated password instead of a shared default credential. Additional users and password changes are managed from the portal.
 
-Applications can use API keys rather than interactive sessions. Keys are shown once when created and stored as hashes. They can be revoked without changing a user's password.
+Applications can use API keys rather than interactive sessions. Keys are shown once when created and stored as hashes. They can be revoked without changing a user's password. All current users and keys have node administration access; separate roles and per-domain key scopes are not implemented.
 
 ![TruthGate user management](content/images/demo/users-dark.webp)
 
@@ -39,7 +39,7 @@ Applications can use API keys rather than interactive sessions. Keys are shown o
 
 TruthGate proxies the native IPFS WebUI through the authenticated portal. Operators keep the interface they already know for browsing files, creating folders, importing content, and managing pins, but the underlying Kubo gateway and RPC API stay bound to loopback inside the appliance.
 
-TruthGate also exposes familiar routes such as `/ipfs/`, `/ipns/`, and the supported `/api/v0/` proxy through its own TLS, authentication, API-key, and rate-protection layers.
+The authenticated `/api/v0/` proxy provides administrative Kubo RPC access. Arbitrary `/ipfs/` and `/ipns/` browsing redirects to a separately hosted HTTPS gateway configured with `Gateway:ContentGatewayOrigin`; without that setting it returns `409`. The local node's identified WebUI is the trusted exception. Published websites continue to use their mapped domains. See [security boundaries](docs/concepts/security-boundaries.md) and the [audit remediation guide](docs/developer/audit-remediation.md).
 
 ### CID and IPNS pinning
 

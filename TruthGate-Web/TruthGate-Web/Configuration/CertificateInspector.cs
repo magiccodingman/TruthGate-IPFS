@@ -12,7 +12,8 @@ namespace TruthGate_Web.Configuration
         Corrupt,
         WrongHostname,
         MissingPrivateKey,
-        NotYetValid
+        NotYetValid,
+        IncompleteChain
     }
 
     public readonly record struct CertificateInspection(
@@ -27,6 +28,22 @@ namespace TruthGate_Web.Configuration
 
     public static class CertificateInspector
     {
+        public static CertificateInspection InspectBundle(
+            CertificateBundle? bundle,
+            string host,
+            DateTimeOffset now,
+            TimeSpan renewalWindow)
+        {
+            var inspection = Inspect(bundle?.Certificate, host, now, renewalWindow);
+            if (inspection.CanServe && bundle is not null && !bundle.HasCompleteChain)
+                return inspection with
+                {
+                    State = CertificateState.IncompleteChain,
+                    Detail = "The stored certificate is missing a complete issuer chain."
+                };
+            return inspection;
+        }
+
         public static CertificateInspection Inspect(
             X509Certificate2? certificate,
             string host,

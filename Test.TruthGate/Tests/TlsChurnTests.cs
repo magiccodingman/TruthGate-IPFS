@@ -1,37 +1,33 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Linq;
+using Microsoft.AspNetCore.Http;
 using System.Net;
-using System.Text;
-using System.Threading.Tasks;
 
-namespace Test.TruthGate.Tests
+namespace Test.TruthGate.Tests;
+
+public sealed class TlsChurnTests
 {
-
-    [Collection("TruthGateServerCollection")]
-    public sealed class TlsChurnTests : IAsyncLifetime
+    [Fact]
+    public async Task New_connections_trigger_a_persisted_ban_but_reused_connections_do_not()
     {
-        private readonly TruthGateWebApplicationFactory _f;
-        private readonly TestClient _client;
-
-        public TlsChurnTests(SqliteTestFixture fx)
+        await using var store = await LimiterStore.CreateAsync();
+        store.Options.TlsChurn.Enabled = true;
+        store.Options.TlsChurn.NewConnectionsPerSec = 3;
+        store.Options.TlsChurn.ObserveSeconds = 3;
+        var limiter = await store.NewServiceAsync();
+        for (var i = 0; i < 12; i++)
         {
-            _f = new TruthGateWebApplicationFactory(fx);
-            _client = new TestClient(_f.CreateClient());
+            var context = RateLimiterLifecycleTests.Request("192.0.2.51");
+            context.Connection.Id = "same-connection";
+            await limiter.TrackTlsChurnAsync(context);
         }
-
-        public Task InitializeAsync() => Task.CompletedTask;
-        public Task DisposeAsync() { _f.Dispose(); return Task.CompletedTask; }
-
-        [Fact]
-        public async Task NewConn_Burst_Triggers_SoftBan()
+        Assert.False(limiter.IsBanned("192.0.2.51"));
+        for (var i = 0; i < 10; i++)
         {
-            var ip = "192.168.1.20";
-            // 10 requests as new connections (threshold ~9 over 3s window)
-            var resps = await _client.BurstAsync("/ipfs/cat", 2000, ip: ip, newConn: true);
-            // Last may already be banned, but ensure next request is
-            var next = await _client.SendAsync("/ipfs/cat", ip: ip);
-            Assert.Equal(HttpStatusCode.Forbidden, next.StatusCode);
+            var context = RateLimiterLifecycleTests.Request("192.0.2.52");
+            context.Connection.Id = "connection-" + i;
+            await limiter.TrackTlsChurnAsync(context);
         }
+        Assert.True(limiter.IsBanned("192.0.2.52"));
+        var restarted = await store.NewServiceAsync();
+        Assert.True(restarted.IsBanned("192.0.2.52"));
     }
 }

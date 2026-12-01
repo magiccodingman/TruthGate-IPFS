@@ -1,165 +1,116 @@
-﻿using Microsoft.Extensions.Caching.Memory;
-using Microsoft.Extensions.Options;
-using System.IO;
-using System.Net;
-using TruthGate_Web.Models;
+using Microsoft.Extensions.Caching.Memory;
+using TruthGate_Web.Security;
 using TruthGate_Web.Utils;
 
-namespace TruthGate_Web.Middleware
-{
-    public static class DomainGatewayMiddleware
-    {
-        // Small result object for one attempt
-        private sealed record RunOnceResult(
-            bool Handled,           // we produced a response OR delegated to next()
-            bool RetryCandidate,    // proxy failed with a status that suggests stale cache (400/404/410)
-            string? Cid,            // cid used (if any)
-            string? MfsPath         // mfs path used (if any)
-        );
+namespace TruthGate_Web.Middleware;
 
-        private static async Task<RunOnceResult> RunOnce(HttpContext ctx, Func<Task> next)
+public static class DomainGatewayMiddleware
+{
+    private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(10);
+
+    public static IApplicationBuilder UseDomainGateway(this IApplicationBuilder app) =>
+        app.Use(async (context, next) =>
         {
-            var mfsPath = DomainHelpers.GetMappedDomain(ctx);
+            var mfsPath = DomainHelpers.GetMappedDomain(context);
             if (string.IsNullOrWhiteSpace(mfsPath))
             {
                 await next();
-                return new RunOnceResult(Handled: true, RetryCandidate: false, Cid: null, MfsPath: null);
+                return;
             }
-
-            var redirectUrl = DomainHelpers.GetRedirectUrl(ctx);
-            if (!string.IsNullOrWhiteSpace(redirectUrl))
-            {
-                ctx.Response.Redirect(redirectUrl, permanent: false);
-                return new RunOnceResult(
-                    Handled: true,
-                    RetryCandidate: false,
-                    Cid: null,
-                    MfsPath: null
-                );
-            }
-
-            // keep /api and /auth exceptions
-            var p = (ctx.Request.Path.Value ?? "").ToLowerInvariant();
-            if (p.StartsWith("/api", StringComparison.OrdinalIgnoreCase) || p.StartsWith("/auth")
-                || p.StartsWith("/.well-known") || p.StartsWith("/_acme"))
+            var endpoint = context.GetEndpoint();
+            if (endpoint?.Metadata.GetMetadata<AcmeChallengeEndpointAttribute>() is not null ||
+                endpoint?.Metadata.GetMetadata<PublicLimitedAttribute>() is not null)
             {
                 await next();
-                return new RunOnceResult(Handled: true, RetryCandidate: false, Cid: null, MfsPath: null);
+                return;
             }
-
-            var clientFactory = ctx.RequestServices.GetRequiredService<IHttpClientFactory>();
-            var cache = ctx.RequestServices.GetRequiredService<IMemoryCache>();
-            var ports = new PortOptions() { Http = 9010 };
-
-            var ttl = TimeSpan.FromMinutes(10);
-
-            // Resolve CID (cached)
-            var cid = await IpfsGateway.ResolveMfsFolderToCidCachedAsync(mfsPath!, clientFactory, cache, ttl);
-            if (string.IsNullOrWhiteSpace(cid))
+            if (!HttpMethods.IsGet(context.Request.Method) && !HttpMethods.IsHead(context.Request.Method))
             {
-                ctx.Response.StatusCode = StatusCodes.Status404NotFound;
-                await ctx.Response.WriteAsync("Site not found (no MFS folder).");
-                return new RunOnceResult(Handled: true, RetryCandidate: false, Cid: null, MfsPath: null);
+                context.Response.StatusCode = StatusCodes.Status405MethodNotAllowed;
+                context.Response.Headers.Allow = "GET, HEAD";
+                return;
             }
-
-            // Locality check (cached)
-            if (!await IpfsGateway.IsCidLocalCachedAsync(cid!, clientFactory, cache, ttl))
+            if (!ContentIdentifier.IsSafePath(context.Request.Path.Value ?? ""))
             {
-                ctx.Response.StatusCode = StatusCodes.Status404NotFound;
-                await ctx.Response.WriteAsync("Site not available locally.");
-                return new RunOnceResult(Handled: true, RetryCandidate: false, Cid: cid, MfsPath: mfsPath);
+                context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                return;
             }
-
-            var rest = ctx.Request.Path.Value?.TrimStart('/') ?? "";
-            var hasExt = Path.HasExtension(ctx.Request.Path.Value ?? "");
-
-            // 1) Implicit /index.html only for nav routes (no extension)
-            if (!hasExt && RequestHelpers.IsHtmlRequest(ctx.Request) && HttpMethods.IsGet(ctx.Request.Method))
+            var redirect = DomainHelpers.GetRedirectUrl(context);
+            if (!string.IsNullOrWhiteSpace(redirect))
             {
-                string canonicalRest = rest;
-                if (canonicalRest.EndsWith("/")) canonicalRest = canonicalRest.TrimEnd('/');
-
-                if (!string.IsNullOrEmpty(canonicalRest))
+                context.Response.Headers.CacheControl = "no-cache, max-age=0, must-revalidate";
+                context.Response.Redirect(redirect);
+                return;
+            }
+            var clients = context.RequestServices.GetRequiredService<IHttpClientFactory>();
+            var cache = context.RequestServices.GetRequiredService<IMemoryCache>();
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                var (cid, target) = await ResolveTargetAsync(context, mfsPath, clients, cache);
+                if (target is null)
                 {
-                    var idxCandidate = canonicalRest + "/index.html";
-                    var (hasIndex, fixedIndexPath) =
-                        await IpfsGateway.PathExistsInIpfsAsync(cid!, idxCandidate, ports.Http, clientFactory, cache, ttl);
-
-                    if (hasIndex)
+                    if (attempt == 0)
                     {
-                        var indexPath = fixedIndexPath ?? idxCandidate;
-                        var idxTarget = $"http://127.0.0.1:{ports.Http}/ipfs/{cid}/{indexPath}{ctx.Request.QueryString}";
-
-                        var ok = await IpfsGateway.Proxy(ctx, idxTarget, clientFactory);
-                        // If proxy failed with 400/404/410, mark retry-candidate
-                        var sc = ctx.Response.StatusCode;
-                        var retry = !ok && (sc == 400 || sc == 404 || sc == 410);
-                        return new RunOnceResult(Handled: true, RetryCandidate: retry, Cid: cid, MfsPath: mfsPath);
+                        Invalidate(mfsPath, cid);
+                        continue;
                     }
-                }
-            }
-
-            // 2) Does requested path exist?
-            var (exists, correctedRest) =
-                await IpfsGateway.PathExistsInIpfsAsync(cid!, rest, ports.Http, clientFactory, cache, ttl);
-
-            // 3) SPA fallback to index.html or 200.html
-            if (!exists)
-            {
-                if (!hasExt && RequestHelpers.IsHtmlRequest(ctx.Request) && HttpMethods.IsGet(ctx.Request.Method))
-                {
-                    foreach (var f in new[] { "index.html", "200.html" })
-                    {
-                        var (fbExists, fbFixed) =
-                            await IpfsGateway.PathExistsInIpfsAsync(cid!, f, ports.Http, clientFactory, cache, ttl);
-
-                        if (fbExists)
-                        {
-                            var chosen = fbFixed ?? f;
-                            var fallbackTarget = $"http://127.0.0.1:{ports.Http}/ipfs/{cid}/{chosen}{ctx.Request.QueryString}";
-                            var ok = await IpfsGateway.Proxy(ctx, fallbackTarget, clientFactory);
-                            var sc = ctx.Response.StatusCode;
-                            var retry = !ok && (sc == 400 || sc == 404 || sc == 410);
-                            return new RunOnceResult(Handled: true, RetryCandidate: retry, Cid: cid, MfsPath: mfsPath);
-                        }
-                    }
-                }
-
-                ctx.Response.StatusCode = StatusCodes.Status404NotFound;
-                await ctx.Response.WriteAsync("Not found.");
-                return new RunOnceResult(Handled: true, RetryCandidate: false, Cid: cid, MfsPath: mfsPath);
-            }
-
-            // 4) Normal proxy
-            var effectiveRest = correctedRest ?? rest;
-            var pathPart = string.IsNullOrEmpty(effectiveRest) ? "" : $"/{effectiveRest.Trim('/')}";
-            var target = $"http://127.0.0.1:{ports.Http}/ipfs/{cid}{pathPart}{ctx.Request.QueryString}";
-
-            var success = await IpfsGateway.Proxy(ctx, target, clientFactory);
-            var status = ctx.Response.StatusCode;
-            var retryCandidate = !success && (status == 400 || status == 404 || status == 410);
-
-            return new RunOnceResult(Handled: true, RetryCandidate: retryCandidate, Cid: cid, MfsPath: mfsPath);
-        }
-
-        // Adds the big “mapped domain to IPFS gateway” behavior with one optional retry on stale cache
-        public static IApplicationBuilder UseDomainGateway(this IApplicationBuilder app)
-        {
-            app.Use(async (ctx, next) =>
-            {
-                // First attempt
-                var res = await RunOnce(ctx, next);
-                if (!res.RetryCandidate)
+                    context.Response.StatusCode = StatusCodes.Status404NotFound;
+                    context.Response.Headers.CacheControl = "no-cache, max-age=0, must-revalidate";
+                    if (!HttpMethods.IsHead(context.Request.Method))
+                        await context.Response.WriteAsync("Site or path not available locally.", context.RequestAborted);
                     return;
+                }
+                // Read upstream headers first. A stale response is disposed before any
+                // downstream status, header or body is committed; streaming remains intact.
+                using var response = await IpfsGateway.OpenResponseAsync(context, target, clients);
+                if (attempt == 0 && (int)response.StatusCode is 400 or 404 or 410)
+                {
+                    Invalidate(mfsPath, cid);
+                    continue;
+                }
+                await IpfsGateway.WriteResponseAsync(context, response, isStaticUrl: false, mappedCid: cid);
+                return;
+            }
+        });
 
-                // Invalidate + retry once
-                if (!string.IsNullOrEmpty(res.Cid)) IpfsCacheIndex.InvalidateCid(res.Cid!);
-                if (!string.IsNullOrEmpty(res.MfsPath)) IpfsCacheIndex.InvalidateMfs(res.MfsPath!);
-
-                await RunOnce(ctx, next);
-            });
-
-            return app;
-        }
+    private static void Invalidate(string mfsPath, string? cid)
+    {
+        if (cid is not null) IpfsCacheIndex.InvalidateCid(cid);
+        IpfsCacheIndex.InvalidateMfs(mfsPath);
     }
+
+    private static async Task<(string? Cid, string? Target)> ResolveTargetAsync(
+        HttpContext context, string mfsPath, IHttpClientFactory clients, IMemoryCache cache)
+    {
+        var cid = await IpfsGateway.ResolveMfsFolderToCidCachedAsync(mfsPath, clients, cache, CacheTtl, context.RequestAborted);
+        if (string.IsNullOrWhiteSpace(cid) || !await IpfsGateway.IsCidLocalCachedAsync(cid, clients, cache, CacheTtl, context.RequestAborted))
+            return (cid, null);
+        var rest = context.Request.Path.Value?.TrimStart('/') ?? "";
+        var navigation = !Path.HasExtension(rest) && RequestHelpers.IsHtmlRequest(context.Request);
+        if (navigation && !string.IsNullOrEmpty(rest.TrimEnd('/')))
+        {
+            var index = rest.TrimEnd('/') + "/index.html";
+            var (exists, corrected) = await IpfsGateway.PathExistsInIpfsAsync(cid, index, 9010, clients, cache, CacheTtl, context.RequestAborted);
+            if (exists) return (cid, Target(cid, corrected ?? index, context));
+        }
+        var (found, path) = await IpfsGateway.PathExistsInIpfsAsync(cid, rest, 9010, clients, cache, CacheTtl, context.RequestAborted);
+        if (found)
+        {
+            var effective = path ?? rest;
+            if (rest.EndsWith('/') && !effective.EndsWith('/')) effective += "/";
+            return (cid, Target(cid, effective, context));
+        }
+        if (navigation)
+        {
+            foreach (var fallback in new[] { "index.html", "200.html" })
+            {
+                var (exists, corrected) = await IpfsGateway.PathExistsInIpfsAsync(cid, fallback, 9010, clients, cache, CacheTtl, context.RequestAborted);
+                if (exists) return (cid, Target(cid, corrected ?? fallback, context));
+            }
+        }
+        return (cid, null);
+    }
+
+    private static string Target(string cid, string path, HttpContext context) =>
+        $"http://127.0.0.1:9010/ipfs/{cid}/{path}{RequestHelpers.ContentQuery(context.Request)}";
 }

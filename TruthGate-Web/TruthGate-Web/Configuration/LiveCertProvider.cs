@@ -1,4 +1,7 @@
 using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Security;
+using TruthGate_Web.Models;
 using System.Security.Cryptography.X509Certificates;
 using TruthGate_Web.Services;
 
@@ -35,11 +38,15 @@ namespace TruthGate_Web.Configuration
         private static readonly TimeSpan RenewalWindow = TimeSpan.FromDays(30);
 
         private readonly SemaphoreSlim _throttle = new(2);
-        private readonly ConcurrentDictionary<string, Lazy<Task>> _inflight =
+        private readonly object _admissionLock = new();
+        private readonly object _policyLock = new();
+        private readonly int _maxPendingIssuance;
+        private readonly HashSet<string> _managementHosts;
+        private readonly ConcurrentDictionary<string, IssuanceFlight> _inflight =
             new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, RetryState> _cooldown =
             new(StringComparer.OrdinalIgnoreCase);
-        private readonly ConcurrentDictionary<string, X509Certificate2> _issuedCache =
+        private readonly ConcurrentDictionary<string, CachedCertificate> _issuedCache =
             new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, CertificateLifecycleStatus> _status =
             new(StringComparer.OrdinalIgnoreCase);
@@ -51,6 +58,26 @@ namespace TruthGate_Web.Configuration
         private readonly ILogger<LiveCertProvider>? _log;
         private readonly string _acmeLabel;
         private readonly TimeProvider _timeProvider;
+        private HostPolicy? _hostPolicy;
+        private CertificateBundle? _fallbackBundle;
+
+        private sealed record CachedCertificate(CertificateBundle Bundle, string? StoreVersion);
+
+        private sealed class IssuanceFlight(CancellationToken cancellationToken)
+        {
+            public CancellationToken CallerCancellation { get; } = cancellationToken;
+            public CancellationTokenSource Cancellation { get; } = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        private sealed record HostPolicy(
+            long? Version,
+            Dictionary<string, SslDecisionKind> Domains,
+            HashSet<string> IpnsHosts,
+            HashSet<string> DesiredHosts);
+
+        public int PendingIssuanceCount => _inflight.Count;
+        public int MaxPendingIssuance => _maxPendingIssuance;
 
         private readonly record struct RetryState(
             DateTimeOffset Until,
@@ -63,8 +90,16 @@ namespace TruthGate_Web.Configuration
             IAcmeIssuer acme,
             IConfigService config,
             ILogger<LiveCertProvider>? log = null,
-            TimeProvider? timeProvider = null)
+            TimeProvider? timeProvider = null,
+            int maxPendingIssuance = 64,
+            IReadOnlyCollection<string>? managementHosts = null)
         {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxPendingIssuance);
+            _maxPendingIssuance = maxPendingIssuance;
+            _managementHosts = (managementHosts ?? [])
+                .Select(CertificateInspector.NormalizeHost)
+                .Where(IsDnsName)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
             _self = self;
             _store = store;
             _acme = acme;
@@ -76,25 +111,45 @@ namespace TruthGate_Web.Configuration
 
         public X509Certificate2 GetSelfSigned() => _self.Get();
 
+        /// <summary>Returns a complete, cached TLS context for this exact SNI name.</summary>
+        public SslStreamCertificateContext GetServerCertificateContext(string? serverName)
+        {
+            var key = CertificateInspector.NormalizeHost(serverName ?? string.Empty);
+            if (key.Length != 0 && !IPAddress.TryParse(key, out _) && IsAuthorized(key))
+            {
+                var bundle = TryLoadIssuedBundle(key);
+                if (bundle is not null)
+                    return bundle.Context;
+                TryQueueIssueIfMissing(key);
+            }
+
+            var fallback = _self.Get();
+            var current = Volatile.Read(ref _fallbackBundle);
+            if (current is not null && ReferenceEquals(current.Certificate, fallback))
+                return current.Context;
+            lock (_policyLock)
+            {
+                current = _fallbackBundle;
+                if (current is null || !ReferenceEquals(current.Certificate, fallback))
+                    Volatile.Write(ref _fallbackBundle, current = new CertificateBundle(fallback));
+            }
+            return current.Context;
+        }
+
         public X509Certificate2? TryLoadIssued(string exactHostKey)
+            => TryLoadIssuedBundle(exactHostKey)?.Certificate;
+
+        public CertificateBundle? TryLoadIssuedBundle(string exactHostKey)
         {
             var key = CertificateInspector.NormalizeHost(exactHostKey);
-            if (key.Length == 0)
+            if (key.Length == 0 || !IsAuthorized(key) || !_issuedCache.TryGetValue(key, out var cached))
                 return null;
 
-            if (!_issuedCache.TryGetValue(key, out var certificate))
-                return null;
-
-            var inspection = CertificateInspector.Inspect(
-                certificate,
-                key,
-                _timeProvider.GetUtcNow(),
-                RenewalWindow);
-
+            var inspection = Inspect(cached.Bundle, key);
             if (inspection.CanServe)
             {
                 UpdateStatus(key, inspection, currentlyServable: true, lastError: null);
-                return certificate;
+                return cached.Bundle;
             }
 
             _issuedCache.TryRemove(key, out _);
@@ -105,17 +160,12 @@ namespace TruthGate_Web.Configuration
         public async Task WarmCacheAsync(string exactHostKey, CancellationToken ct = default)
         {
             var key = CertificateInspector.NormalizeHost(exactHostKey);
-            if (key.Length == 0)
+            if (key.Length == 0 || !IsAuthorized(key))
                 return;
-
             var (_, inspection) = await LoadAndInspectAsync(key, quarantineCorrupt: true, ct)
                 .ConfigureAwait(false);
-
-            UpdateStatus(
-                key,
-                inspection,
-                currentlyServable: inspection.CanServe,
-                lastError: inspection.CanServe ? null : inspection.Detail);
+            UpdateStatus(key, inspection, inspection.CanServe,
+                inspection.CanServe ? null : inspection.Detail);
         }
 
         public Task ReconcileAsync(string exactHostKey, CancellationToken ct = default)
@@ -139,9 +189,12 @@ namespace TruthGate_Web.Configuration
         }
 
         public IReadOnlyCollection<CertificateLifecycleStatus> GetStatusSnapshot()
-            => _status.Values
+        {
+            var desired = GetHostPolicy().DesiredHosts;
+            return _status.Values.Where(status => desired.Contains(status.Host))
                 .OrderBy(status => status.Host, StringComparer.OrdinalIgnoreCase)
                 .ToArray();
+        }
 
         public object GetCooldownSnapshot(string host)
         {
@@ -165,66 +218,73 @@ namespace TruthGate_Web.Configuration
             string exactHostKey,
             CancellationToken ct)
         {
+            ct.ThrowIfCancellationRequested();
             var key = CertificateInspector.NormalizeHost(exactHostKey);
-            if (key.Length == 0)
+            if (key.Length == 0 || !IsAuthorized(key))
                 return (Task.CompletedTask, false);
 
-            var decision = DecideForHostIncludingStarish(key);
-            if (decision.Kind != SslDecisionKind.RealIfPresent)
-                return (Task.CompletedTask, false);
-
-            if (_cooldown.TryGetValue(key, out var retry) &&
-                _timeProvider.GetUtcNow() < retry.Until)
+            IssuanceFlight flight;
+            lock (_admissionLock)
             {
-                _log?.LogWarning(
-                    "[TLS] {Host} is in cooldown until {Until} after {Failures} failure(s); reconciliation skipped",
-                    key,
-                    retry.Until,
-                    retry.Failures);
-
-                RefreshInFlightStatus(key, false);
-                return (Task.CompletedTask, false);
+                if (_inflight.TryGetValue(key, out var existing))
+                    return (existing.Completion.Task, false);
+                if (_cooldown.TryGetValue(key, out var retry) && _timeProvider.GetUtcNow() < retry.Until)
+                    return (Task.CompletedTask, false);
+                // Count both running and waiting work. Invalid names never allocate
+                // a task, per-host retry entry or certificate status.
+                if (_inflight.Count >= _maxPendingIssuance)
+                    return (Task.CompletedTask, false);
+                flight = new IssuanceFlight(ct);
+                _inflight[key] = flight;
             }
-
-            var candidate = new Lazy<Task>(
-                () => ReconcileCoreAsync(key, ct),
-                LazyThreadSafetyMode.ExecutionAndPublication);
-
-            var winner = _inflight.GetOrAdd(key, candidate);
-            var started = ReferenceEquals(candidate, winner);
-            var task = winner.Value;
-
-            if (started)
-                _ = CleanupFlightAsync(key, candidate, task);
-
-            RefreshInFlightStatus(key, true);
-            return (task, started);
+            _ = RunFlightAsync(key, flight);
+            return (flight.Completion.Task, true);
         }
 
-        private async Task CleanupFlightAsync(string key, Lazy<Task> owner, Task task)
+        private async Task RunFlightAsync(string key, IssuanceFlight flight)
         {
+            Exception? failure = null;
+            var cancellationToken = flight.Cancellation.Token;
             try
             {
-                await task.ConfigureAwait(false);
+                await ReconcileCoreAsync(key, cancellationToken).ConfigureAwait(false);
             }
+            catch (Exception ex) { failure = ex; }
             finally
             {
-                if (_inflight.TryGetValue(key, out var current) &&
-                    ReferenceEquals(current, owner))
+                lock (_admissionLock)
                 {
-                    _inflight.TryRemove(key, out _);
+                    if (_inflight.TryGetValue(key, out var current) && ReferenceEquals(current, flight))
+                        _inflight.TryRemove(key, out _);
+                    flight.Cancellation.Dispose();
                 }
-
                 RefreshInFlightStatus(key, false);
             }
+
+            if (failure is OperationCanceledException && cancellationToken.IsCancellationRequested)
+            {
+                if (flight.CallerCancellation.IsCancellationRequested)
+                    flight.Completion.TrySetCanceled(flight.CallerCancellation);
+                else
+                    // Removing a host is a completed no-op, not a failure of the
+                    // entire background reconciliation pass waiting on this task.
+                    flight.Completion.TrySetResult();
+            }
+            else if (failure is not null)
+                flight.Completion.TrySetException(failure);
+            else
+                flight.Completion.TrySetResult();
         }
 
         private async Task ReconcileCoreAsync(string key, CancellationToken ct)
         {
-            X509Certificate2? lastKnownServable = null;
+            _issuedCache.TryGetValue(key, out var previous);
+            var lastKnownServable = previous?.Bundle;
 
             try
             {
+                if (!IsAuthorized(key))
+                    return;
                 var (existing, inspection) = await LoadAndInspectAsync(
                     key,
                     quarantineCorrupt: true,
@@ -248,6 +308,10 @@ namespace TruthGate_Web.Configuration
                 await _throttle.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
+                    // Configuration can change while a permitted host waits its turn.
+                    ct.ThrowIfCancellationRequested();
+                    if (!IsAuthorized(key))
+                        return;
                     var (latest, latestInspection) = await LoadAndInspectAsync(
                         key,
                         quarantineCorrupt: true,
@@ -274,16 +338,15 @@ namespace TruthGate_Web.Configuration
                         latestInspection.State,
                         key);
 
-                    var issued = await _acme.IssueOrRenewAsync(key, ct).ConfigureAwait(false);
+                    var issued = await _acme.IssueOrRenewBundleAsync(key, ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    if (!IsAuthorized(key))
+                        return;
                     if (issued is null)
                         throw new InvalidOperationException(
                             $"ACME issuer returned no certificate for '{key}'.");
 
-                    var issuedInspection = CertificateInspector.Inspect(
-                        issued,
-                        key,
-                        _timeProvider.GetUtcNow(),
-                        RenewalWindow);
+                    var issuedInspection = Inspect(issued, key);
 
                     if (!issuedInspection.CanServe)
                     {
@@ -292,12 +355,15 @@ namespace TruthGate_Web.Configuration
                             $"{issuedInspection.State}. {issuedInspection.Detail}");
                     }
 
-                    await _store.SaveAsync(key, issued, ct).ConfigureAwait(false);
+                    await _store.SaveBundleAsync(key, issued, ct).ConfigureAwait(false);
+                    if (!IsAuthorized(key))
+                        return;
 
                     var (persisted, persistedInspection) = await LoadAndInspectAsync(
                         key,
                         quarantineCorrupt: false,
-                        ct).ConfigureAwait(false);
+                        ct,
+                        forceReload: true).ConfigureAwait(false);
 
                     if (persisted is null || !persistedInspection.CanServe)
                     {
@@ -306,7 +372,8 @@ namespace TruthGate_Web.Configuration
                             $"{persistedInspection.State}. {persistedInspection.Detail}");
                     }
 
-                    _issuedCache[key] = persisted;
+                    if (!IsAuthorized(key))
+                        return;
                     _cooldown.TryRemove(key, out _);
 
                     var now = _timeProvider.GetUtcNow();
@@ -339,8 +406,10 @@ namespace TruthGate_Web.Configuration
             }
             catch (Exception ex)
             {
-                if (lastKnownServable is not null)
-                    _issuedCache[key] = lastKnownServable;
+                if (!IsAuthorized(key))
+                    return;
+                if (lastKnownServable is not null && Inspect(lastKnownServable, key).CanServe)
+                    _issuedCache[key] = new CachedCertificate(lastKnownServable, StoreVersion: null);
                 else
                     _issuedCache.TryRemove(key, out _);
 
@@ -354,65 +423,61 @@ namespace TruthGate_Web.Configuration
             }
         }
 
-        private async Task<(X509Certificate2? Certificate, CertificateInspection Inspection)>
+        private CertificateInspection Inspect(CertificateBundle? bundle, string key)
+            => CertificateInspector.InspectBundle(bundle, key, _timeProvider.GetUtcNow(), RenewalWindow);
+
+        private async Task<(CertificateBundle? Certificate, CertificateInspection Inspection)>
             LoadAndInspectAsync(
                 string key,
                 bool quarantineCorrupt,
-                CancellationToken ct)
+                CancellationToken ct,
+                bool forceReload = false)
         {
             try
             {
-                var certificate = await _store.LoadAsync(key, ct).ConfigureAwait(false);
-                var inspection = CertificateInspector.Inspect(
-                    certificate,
-                    key,
-                    _timeProvider.GetUtcNow(),
-                    RenewalWindow);
+                ct.ThrowIfCancellationRequested();
+                var versioned = _store as IVersionedCertificateStore;
+                var versionBefore = versioned?.GetVersion(key);
+                if (!forceReload && versionBefore is not null &&
+                    _issuedCache.TryGetValue(key, out var cached) && cached.StoreVersion == versionBefore)
+                    return (cached.Bundle, Inspect(cached.Bundle, key));
 
-                if (inspection.CanServe && certificate is not null)
-                    _issuedCache[key] = certificate;
+                var bundle = await _store.LoadBundleAsync(key, ct).ConfigureAwait(false);
+                var inspection = Inspect(bundle, key);
+                if (inspection.CanServe && bundle is not null && IsAuthorized(key))
+                {
+                    // Build the complete context off the handshake path. Retired
+                    // bundles are not disposed while connections may still reference
+                    // their context; X509 handles are reclaimed when references end.
+                    _ = bundle.Context;
+                    var versionAfter = versioned?.GetVersion(key);
+                    _issuedCache[key] = new CachedCertificate(bundle,
+                        versionBefore == versionAfter ? versionAfter : null);
+                }
                 else
                     _issuedCache.TryRemove(key, out _);
-
-                return (certificate, inspection);
+                return (bundle, inspection);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _issuedCache.TryRemove(key, out _);
-
-                _log?.LogWarning(
-                    ex,
-                    "[TLS] Stored certificate for {Host} could not be loaded and will be repaired",
-                    key);
-
+                _log?.LogWarning(ex, "[TLS] Stored certificate for {Host} could not be loaded and will be repaired", key);
                 if (quarantineCorrupt && _store is ICertificateStoreMaintenance maintenance)
                 {
-                    try
+                    try { await maintenance.QuarantineAsync(key, ex.Message, ct).ConfigureAwait(false); }
+                    catch (Exception quarantineException) when (quarantineException is not OperationCanceledException)
                     {
-                        await maintenance.QuarantineAsync(key, ex.Message, ct)
-                            .ConfigureAwait(false);
-                    }
-                    catch (Exception quarantineException)
-                    {
-                        _log?.LogWarning(
-                            quarantineException,
-                            "[TLS] Could not quarantine the broken certificate for {Host}",
-                            key);
+                        _log?.LogWarning(quarantineException, "[TLS] Could not quarantine the broken certificate for {Host}", key);
                     }
                 }
-
-                return (
-                    null,
-                    new CertificateInspection(
-                        CertificateState.Corrupt,
-                        null,
-                        null,
-                        ex.Message));
+                return (null, new CertificateInspection(CertificateState.Corrupt, null, null, ex.Message));
             }
         }
 
         private void RegisterFailure(string key, string error)
         {
+            if (!IsAuthorized(key))
+                return;
             var now = _timeProvider.GetUtcNow();
             var retry = _cooldown.AddOrUpdate(
                 key,
@@ -467,6 +532,8 @@ namespace TruthGate_Web.Configuration
             bool currentlyServable,
             string? lastError)
         {
+            if (!IsAuthorized(key))
+                return;
             var retry = _cooldown.TryGetValue(key, out var existingRetry)
                 ? existingRetry
                 : (RetryState?)null;
@@ -496,138 +563,107 @@ namespace TruthGate_Web.Configuration
             _status[key] = existing with { IssuanceInFlight = inFlight };
         }
 
-        private (string? BaseHost, bool Enabled) GetIpnsWildcardBase()
-        {
-            var wildcard = _config.Get().IpnsWildCardSubDomain;
-            if (wildcard is null)
-                return (null, false);
-
-            var baseHost = CertificateInspector.NormalizeHost(wildcard.WildCardSubDomain ?? string.Empty);
-            var useSsl = bool.TryParse(wildcard.UseSSL, out var enabled) && enabled;
-
-            if (baseHost.Length == 0 || !useSsl)
-                return (null, false);
-
-            return (baseHost, true);
-        }
-
-        private static string? LeftLabel(string host)
-        {
-            var normalized = CertificateInspector.NormalizeHost(host);
-            var index = normalized.IndexOf('.');
-            return index <= 0 ? null : normalized[..index];
-        }
-
-        private bool IsAuthorizedIpnsStarishHost(string host)
-        {
-            host = CertificateInspector.NormalizeHost(host);
-            var (baseHost, enabled) = GetIpnsWildcardBase();
-            if (!enabled || baseHost is null)
-                return false;
-
-            if (!(host == baseHost ||
-                  host.EndsWith("." + baseHost, StringComparison.OrdinalIgnoreCase)))
-            {
-                return false;
-            }
-
-            var left = LeftLabel(host);
-            if (left is null)
-                return false;
-
-            var authorized = _config.Get().Domains
-                .Select(domain => new { domain.IpnsPeerId, domain.IpnsKeyName })
-                .Where(value =>
-                    !string.IsNullOrWhiteSpace(value.IpnsPeerId) ||
-                    !string.IsNullOrWhiteSpace(value.IpnsKeyName));
-
-            foreach (var value in authorized)
-            {
-                if (!string.IsNullOrWhiteSpace(value.IpnsPeerId) &&
-                    string.Equals(
-                        left,
-                        value.IpnsPeerId.Trim(),
-                        StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-
-                if (!string.IsNullOrWhiteSpace(value.IpnsKeyName) &&
-                    string.Equals(
-                        left,
-                        value.IpnsKeyName.Trim(),
-                        StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
         public SslDecision DecideForHostIncludingStarish(string host)
         {
-            host = CertificateInspector.NormalizeHost(host);
-
-            var match = _config.Get().Domains.FirstOrDefault(domain =>
-                string.Equals(
-                    CertificateInspector.NormalizeHost(domain.Domain ?? string.Empty),
-                    host,
-                    StringComparison.OrdinalIgnoreCase));
-
-            if (match is not null)
-            {
-                var useSsl = bool.TryParse(match.UseSSL, out var enabled) && enabled;
-                return useSsl
-                    ? new SslDecision(SslDecisionKind.RealIfPresent)
-                    : new SslDecision(SslDecisionKind.NoneFailTls);
-            }
-
-            if (IsAuthorizedIpnsStarishHost(host))
-                return new SslDecision(SslDecisionKind.RealIfPresent);
-
-            return new SslDecision(SslDecisionKind.SelfSigned);
+            var key = CertificateInspector.NormalizeHost(host);
+            var policy = GetHostPolicy();
+            if (policy.Domains.TryGetValue(key, out var decision))
+                return new SslDecision(decision);
+            return new SslDecision(policy.IpnsHosts.Contains(key)
+                ? SslDecisionKind.RealIfPresent : SslDecisionKind.SelfSigned);
         }
 
         public SslDecision DecideForHost(string host)
         {
-            host = CertificateInspector.NormalizeHost(host);
-
-            var match = _config.Get().Domains.FirstOrDefault(domain =>
-                string.Equals(
-                    CertificateInspector.NormalizeHost(domain.Domain ?? string.Empty),
-                    host,
-                    StringComparison.OrdinalIgnoreCase));
-
-            if (match is null)
-                return new SslDecision(SslDecisionKind.SelfSigned);
-
-            var useSsl = bool.TryParse(match.UseSSL, out var enabled) && enabled;
-            return useSsl
-                ? new SslDecision(SslDecisionKind.RealIfPresent)
-                : new SslDecision(SslDecisionKind.NoneFailTls);
+            var key = CertificateInspector.NormalizeHost(host);
+            return new SslDecision(GetHostPolicy().Domains.TryGetValue(key, out var decision)
+                ? decision : SslDecisionKind.SelfSigned);
         }
 
         public IEnumerable<string> EnumerateAuthorizedIpnsHosts()
         {
-            var (baseHost, enabled) = GetIpnsWildcardBase();
-            if (!enabled || baseHost is null)
-                yield break;
+            var policy = GetHostPolicy();
+            return policy.IpnsHosts.Where(policy.DesiredHosts.Contains).ToArray();
+        }
 
-            var config = _config.Get();
-            foreach (var domain in config.Domains.Where(domain =>
-                         bool.TryParse(domain.UseSSL, out var useSsl) && useSsl))
+        public IReadOnlyCollection<string> EnumerateDesiredHosts()
+            => GetHostPolicy().DesiredHosts.ToArray();
+
+        private bool IsAuthorized(string key) => GetHostPolicy().DesiredHosts.Contains(key);
+
+        private HostPolicy GetHostPolicy()
+        {
+            var version = (_config as IConfigVersionSource)?.Version;
+            var policy = Volatile.Read(ref _hostPolicy);
+            if (version is not null && policy is not null && policy.Version == version)
+                return policy;
+
+            lock (_policyLock)
             {
-                var identifiers = new[]
-                    {
-                        domain.IpnsPeerId?.Trim(),
-                        domain.IpnsKeyName?.Trim()
-                    }
-                    .Where(value => !string.IsNullOrWhiteSpace(value))
-                    .Distinct(StringComparer.OrdinalIgnoreCase);
+                version = (_config as IConfigVersionSource)?.Version;
+                policy = _hostPolicy;
+                if (version is not null && policy is not null && policy.Version == version)
+                    return policy;
+                policy = BuildHostPolicy(_config.Get(), version);
+                Volatile.Write(ref _hostPolicy, policy);
+            }
+            PruneRemovedHosts();
+            return policy;
+        }
 
-                foreach (var identifier in identifiers)
-                    yield return $"{identifier!.ToLowerInvariant()}.{baseHost}";
+        private HostPolicy BuildHostPolicy(Config config, long? version)
+        {
+            var domains = new Dictionary<string, SslDecisionKind>(StringComparer.OrdinalIgnoreCase);
+            var ipnsHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var wildcard = config.IpnsWildCardSubDomain;
+            var baseHost = CertificateInspector.NormalizeHost(wildcard?.WildCardSubDomain ?? string.Empty);
+            var ipnsEnabled = IsDnsName(baseHost) && bool.TryParse(wildcard?.UseSSL, out var enabled) && enabled;
+            foreach (var domain in config.Domains ?? [])
+            {
+                var host = CertificateInspector.NormalizeHost(domain.Domain ?? string.Empty);
+                var useSsl = bool.TryParse(domain.UseSSL, out var ssl) && ssl;
+                if (IsDnsName(host))
+                    domains.TryAdd(host, useSsl ? SslDecisionKind.RealIfPresent : SslDecisionKind.NoneFailTls);
+                if (!ipnsEnabled || !useSsl)
+                    continue;
+                foreach (var identifier in new[] { domain.IpnsPeerId, domain.IpnsKeyName })
+                {
+                    var label = CertificateInspector.NormalizeHost(identifier ?? string.Empty);
+                    if (IsDnsLabel(label) && label.Length + 1 + baseHost.Length <= 253)
+                        ipnsHosts.Add($"{label}.{baseHost}");
+                }
+            }
+            // Management hosts are explicitly allowed for issuance, not content
+            // mappings. The configured domain's policy retains precedence if an
+            // operator mistakenly lists the same host in both sets.
+            foreach (var host in _managementHosts)
+                domains.TryAdd(host, SslDecisionKind.RealIfPresent);
+            var desired = domains.Where(pair => pair.Value == SslDecisionKind.RealIfPresent)
+                .Select(pair => pair.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            desired.UnionWith(ipnsHosts.Where(host => !domains.TryGetValue(host, out var value) || value == SslDecisionKind.RealIfPresent));
+            return new HostPolicy(version, domains, ipnsHosts, desired);
+        }
+
+        private static bool IsDnsName(string host)
+            => host.Length is > 0 and <= 253 && !IPAddress.TryParse(host, out _) && host.Split('.').All(IsDnsLabel);
+
+        private static bool IsDnsLabel(string label)
+            => label.Length is > 0 and <= 63 && label[0] != '-' && label[^1] != '-' &&
+               label.All(character => char.IsAsciiLetterOrDigit(character) || character == '-');
+
+        private void PruneRemovedHosts()
+        {
+            var desired = Volatile.Read(ref _hostPolicy)!.DesiredHosts;
+            foreach (var key in _status.Keys.Where(key => !desired.Contains(key)))
+                _status.TryRemove(key, out _);
+            foreach (var key in _cooldown.Keys.Where(key => !desired.Contains(key)))
+                _cooldown.TryRemove(key, out _);
+            foreach (var key in _issuedCache.Keys.Where(key => !desired.Contains(key)))
+                _issuedCache.TryRemove(key, out _);
+            foreach (var flight in _inflight.Where(pair => !desired.Contains(pair.Key)).Select(pair => pair.Value))
+            {
+                try { flight.Cancellation.Cancel(); }
+                catch (ObjectDisposedException) { }
             }
         }
     }

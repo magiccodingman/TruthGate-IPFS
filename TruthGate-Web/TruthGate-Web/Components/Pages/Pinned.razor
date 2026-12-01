@@ -12,6 +12,7 @@
 @rendermode InteractiveServer
 @inject IJSRuntime JS
 
+<ManagementSessionView>
 <MudContainer Class="py-3" MaxWidth="MaxWidth.Large">
     <div class="flex items-center justify-between mb-4">
         <MudText Typo="Typo.h3">Pinned Content</MudText>
@@ -138,6 +139,7 @@
         </PagerContent>
     </MudTable>
 </MudContainer>
+</ManagementSessionView>
 
 @code {
     private bool _loading = true;

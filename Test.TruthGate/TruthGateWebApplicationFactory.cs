@@ -1,174 +1,150 @@
-﻿using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.VisualStudio.TestPlatform.TestHost;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
-using System.Net;
-using System.Net.Http.Headers;
-using System.Security.Claims;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using TruthGate_Web.Services;
-using TruthGate_Web.Security;
+using System.Net;
+using System.Security.Claims;
+using System.Text.Encodings.Web;
 using TruthGate_Web.Middleware;
 using TruthGate_Web.Models;
+using TruthGate_Web.Security;
+using TruthGate_Web.Services;
 
-namespace Test.TruthGate
+namespace Test.TruthGate;
+
+/// <summary>
+/// A local TestServer for the real rate/auth middleware. Only identity transport, client
+/// address and connection IDs are supplied by fixtures; key validation is production code.
+/// Each server has an isolated database unless a restart test explicitly reuses its path.
+/// </summary>
+public sealed class TruthGateWebApplicationFactory : IDisposable
 {
-    public sealed class TruthGateWebApplicationFactory : WebApplicationFactory<TruthGate_Web.Program>
+    public const string ValidAdminKey = "VALID-ADMIN-KEY";
+    private readonly TestServer _server;
+    public string DatabasePath { get; }
+    public IServiceProvider Services => _server.Services;
+    public TestKeyProvider Keys { get; } = new();
+
+    public TruthGateWebApplicationFactory(SqliteTestFixture fixture, string? databasePath = null,
+        Action<RateLimiterOptions>? configure = null)
     {
-        private readonly SqliteTestFixture _fx;
-        public TruthGateWebApplicationFactory(SqliteTestFixture fx) => _fx = fx;
-        public const string ValidAdminKey = "VALID-ADMIN-KEY";
-        protected override void ConfigureWebHost(IWebHostBuilder builder)
-        {
-            // Force the host to treat the web app assembly as the application
-            var webAsm = typeof(TruthGate_Web.Program).Assembly;
-            var appName = webAsm.GetName().Name!;
-            var webAsmDir = Path.GetDirectoryName(webAsm.Location)!;
-            var manifest = Path.Combine(webAsmDir, $"{appName}.staticwebassets.endpoints.json");
-
-            // 1) Make the host think the ApplicationName is the web app (not the test project)
-            builder.UseSetting(WebHostDefaults.ApplicationKey, appName);
-
-            // 2) Provide the manifest path via host setting (this is what MapStaticAssets reads)
-            builder.UseSetting(WebHostDefaults.StaticWebAssetsKey, manifest);
-
-            // 3) Also set the legacy env var (some code paths still read it)
-            if (File.Exists(manifest))
-                Environment.SetEnvironmentVariable("ASPNETCORE_STATICWEBASSETS", manifest);
-
-            // (optional but nice) make content root the web app’s output dir
-            builder.UseContentRoot(webAsmDir);
-
-            // If you guard MapStaticAssets in Program, set Testing env:
-            builder.UseEnvironment("Testing");
-
-
-            builder.ConfigureAppConfiguration((ctx, cfg) =>
+        DatabasePath = databasePath ?? Path.Combine(fixture.TempRoot, Guid.NewGuid().ToString("N"), "ratelimiter.db");
+        Directory.CreateDirectory(Path.GetDirectoryName(DatabasePath)!);
+        var builder = new WebHostBuilder().UseEnvironment("Testing")
+            .ConfigureServices(services =>
             {
-                cfg.AddInMemoryCollection(new Dictionary<string, string?>
-                {
-                    ["RateLimiterOptions:Admin:MaxBadKeyPerIpPer24h"] = "3",
-                    ["RateLimiterOptions:Admin:GraceDays"] = "7",
-                    ["RateLimiterOptions:Public:PerIpPerMinute"] = "6",
-                    ["RateLimiterOptions:Public:GlobalTiers:0:Threshold"] = "10",
-                    ["RateLimiterOptions:Public:GlobalTiers:0:NewPerMinute"] = "4",
-                    ["RateLimiterOptions:Public:GlobalTiers:1:Threshold"] = "20",
-                    ["RateLimiterOptions:Public:GlobalTiers:1:NewPerMinute"] = "3",
-                    ["RateLimiterOptions:Public:GlobalTiers:2:Threshold"] = "30",
-                    ["RateLimiterOptions:Public:GlobalTiers:2:NewPerMinute"] = "2",
-                    ["RateLimiterOptions:Gateway:FreePerMinute"] = "8",
-                    ["RateLimiterOptions:Gateway:HourlyOverage"] = "16",
-                    ["RateLimiterOptions:Gateway:BanOnExhaustion"] = "00:00:06",
-                    ["RateLimiterOptions:TlsChurn:Enabled"] = "true",
-                    ["RateLimiterOptions:TlsChurn:NewConnectionsPerSec"] = "3",
-                    ["RateLimiterOptions:TlsChurn:MinReqPerConn"] = "1.2",
-                    ["RateLimiterOptions:TlsChurn:ObserveSeconds"] = "3",
-                });
-            });
-
-            builder.ConfigureServices(services =>
-            {
-                services.AddSingleton<IConfigService>(new TestConfigService(_fx.ConfigPath));
+                services.AddLogging();
+                services.AddRouting();
+                services.AddAuthentication("TestCookie")
+                    .AddScheme<AuthenticationSchemeOptions, TestCookieHandler>("TestCookie", _ => { });
+                services.AddSingleton<IApiKeyProvider>(Keys);
+                services.AddSingleton<IConfigService>(new TestConfigService(Path.ChangeExtension(DatabasePath, ".json")));
                 services.AddMemoryCache();
-
-
-
-                // New signature: no cfg param
-                services.AddTruthGateRateLimiter();
-
-
-                // Apply EF migrations once
-                using var sp = services.BuildServiceProvider();
-                using var scope = sp.CreateScope();
-                var dbf = scope.ServiceProvider.GetRequiredService<IDbContextFactory<RateLimiterDbContext>>();
-                using var db = dbf.CreateDbContext();
-                db.Database.Migrate();
-            });
-
-            builder.Configure(app =>
-            {
-                app.Use(async (ctx, next) =>
+                services.Configure<RateLimiterOptions>(options =>
                 {
-                    // spoof IP / auth (optional)
-                    if (ctx.Request.Headers.TryGetValue("X-Test-IP", out var ip))
-                        ctx.Connection.RemoteIpAddress = IPAddress.Parse(ip!);
+                    options.Admin.MaxBadKeyPerIpPer24h = 3;
+                    options.Public.PerIpPerMinute = 6;
+                    options.Public.GlobalTiers = [(10, 4), (20, 3), (30, 2)];
+                    options.Gateway.FreePerMinute = 8;
+                    options.Gateway.HourlyOverage = 16;
+                    options.Gateway.BanOnExhaustion = TimeSpan.FromMinutes(1);
+                    options.TlsChurn.Enabled = false;
+                    options.TlsChurn.NewConnectionsPerSec = 3;
+                    options.TlsChurn.ObserveSeconds = 3;
+                    options.TlsChurn.MinReqPerConn = 1.2;
+                    configure?.Invoke(options);
+                });
+                services.AddTruthGateRateLimiter($"Data Source={DatabasePath};Pooling=False");
+                // These tests control flushing explicitly. Worker scheduling is covered
+                // separately and must not make enforcement assertions timing-dependent.
+                foreach (var descriptor in services.Where(x => x.ServiceType == typeof(IHostedService)
+                    && (x.ImplementationType == typeof(RateLimiterFlushWorker)
+                        || x.ImplementationType == typeof(RateLimiterPurgeWorker))).ToArray())
+                    services.Remove(descriptor);
+            })
+            .Configure(app =>
+            {
+                var database = app.ApplicationServices.GetRequiredService<IDbContextFactory<RateLimiterDbContext>>();
+                using (var db = database.CreateDbContext()) db.Database.Migrate();
+                ((RateLimiterService)app.ApplicationServices.GetRequiredService<IRateLimiterService>())
+                    .InitializeAsync().GetAwaiter().GetResult();
 
-                    // resolve admin key result for this request
-                    var res = KeyValidationResult.Missing;
-                    if (ctx.Request.Headers.TryGetValue("X-Admin-Key", out var key))
-                        res = key == TruthGateWebApplicationFactory.ValidAdminKey
-                            ? KeyValidationResult.Valid
-                            : KeyValidationResult.Invalid;
-
-                    ctx.Items[RateLimiterConstants.KeyValidationResultItem] = res;
-
+                app.Use(async (context, next) =>
+                {
+                    var supplied = context.Request.Headers["X-Test-IP"].FirstOrDefault()
+                        ?? context.Request.Headers["X-Test-IPv6"].FirstOrDefault();
+                    context.Connection.RemoteIpAddress = IPAddress.Parse(supplied ?? "192.0.2.254");
+                    context.Connection.Id = context.Request.Headers.ContainsKey("X-Test-Conn-Close")
+                        ? Guid.NewGuid().ToString("N") : "reused-test-connection";
                     await next();
                 });
-
-
-                app.UseGatewayRateProtection();
+                // Keep the same relative ordering as the production entry point.
                 app.UseRouting();
+                app.UseAuthentication();
+                app.UseApiKeyAuthentication();
+                app.UseGatewayRateProtection();
                 app.UseTruthGateRateLimiter();
-
                 app.UseEndpoints(endpoints =>
                 {
                     endpoints.MapGet("/admin/secret", () => Results.Ok("ok"))
-                             .WithMetadata(new AdminProtectedAttribute());
-
-                    endpoints.MapGet("/public/ping", () => Results.Ok("pong"))
-                             .WithMetadata(new PublicLimitedAttribute());
-
-                    endpoints.MapGet("/ipfs/{**rest}", (string rest) => Results.Ok($"ipfs:{rest}"));
-
+                        .WithMetadata(new AdminProtectedAttribute());
+                    endpoints.MapGet("/public/ping", () => Results.Ok("ok"))
+                        .WithMetadata(new PublicLimitedAttribute()).AllowAnonymous();
+                    endpoints.MapGet("/ipfs/cat", () => Results.Ok("ok")).AllowAnonymous();
+                    endpoints.MapPost("/auth/login", () => Results.Ok("login fixture")).AllowAnonymous();
+                    endpoints.MapPost("/api/v0/name/publish", (HttpContext context) => Results.Text(context.Request.Query["key"].ToString()))
+                        .WithMetadata(new AdminProtectedAttribute());
                     endpoints.MapPost("/_test/flush", async context =>
                     {
-                        var svc = (RateLimiterService)context.RequestServices.GetRequiredService<IRateLimiterService>();
-                        var mi = typeof(RateLimiterService).GetMethod("FlushAsync",
-                            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
-                        await (Task)mi.Invoke(svc, null)!;
+                        await ((RateLimiterService)context.RequestServices.GetRequiredService<IRateLimiterService>()).FlushAsync();
                         await Results.Ok().ExecuteAsync(context);
-                    });
-
-                    endpoints.MapGet("/_test/bans", async context =>
-                    {
-                        var svc = context.RequestServices.GetRequiredService<IRateLimiterService>();
-                        var (items, total) = await svc.GetBansAsync(1, 100);
-                        await Results.Json(new { total, items }).ExecuteAsync(context);
-                    });
+                    }).AllowAnonymous();
                 });
             });
-        }
+        _server = new TestServer(builder);
+    }
 
+    public HttpClient CreateClient() => _server.CreateClient();
+    public void Dispose() => _server.Dispose();
 
-        private sealed class TestConfigService : IConfigService
+    public sealed class TestKeyProvider : IApiKeyProvider
+    {
+        private int _validations;
+        public int ValidationCount => Volatile.Read(ref _validations);
+        public string GetCurrentKey() => ValidAdminKey;
+        public bool IsValid(string? apiKey)
         {
-            public string ConfigPath { get; }
-            public TestConfigService(string path) => ConfigPath = path;
+            Interlocked.Increment(ref _validations);
+            return apiKey == ValidAdminKey;
+        }
+        public DateTimeOffset CreatedAt => DateTimeOffset.UtcNow;
+        public DateTimeOffset ExpiresAt => DateTimeOffset.UtcNow.AddDays(1);
+    }
 
-            public Task SaveAsync(Config newConfig, CancellationToken ct = default)
-            {
-                return Task.Delay(1);
-            }
+    private sealed class TestConfigService(string path) : IConfigService
+    {
+        private Config _config = new();
+        public string ConfigPath => path;
+        public Config Get() => _config;
+        public Task SaveAsync(Config newConfig, CancellationToken ct = default) { _config = newConfig; return Task.CompletedTask; }
+        public Task UpdateAsync(Action<Config> mutator, CancellationToken ct = default) { mutator(_config); return Task.CompletedTask; }
+    }
 
-            public Task UpdateAsync(Action<Config> mutator, CancellationToken ct = default)
-            {
-                return Task.Delay(1);
-            }
-
-            public Config Get() => new Config();
+    private sealed class TestCookieHandler(IOptionsMonitor<AuthenticationSchemeOptions> options,
+        ILoggerFactory logger, UrlEncoder encoder) : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
+    {
+        protected override Task<AuthenticateResult> HandleAuthenticateAsync()
+        {
+            if (Request.Headers["X-Test-User-Authenticated"] != "1")
+                return Task.FromResult(AuthenticateResult.NoResult());
+            var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, "test-user")], Scheme.Name);
+            return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(identity), Scheme.Name)));
         }
     }
 }

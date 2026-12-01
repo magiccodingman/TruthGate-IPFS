@@ -92,6 +92,7 @@ namespace TruthGate_Web.Models
     {
         public string UserName { get; set; }
         public string PasswordHashed { get; set; }
+        public string SecurityStamp { get; set; } = Guid.NewGuid().ToString("N");
     }
 
     public class IpnsKey

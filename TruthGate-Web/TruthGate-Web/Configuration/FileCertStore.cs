@@ -6,6 +6,20 @@ namespace TruthGate_Web.Configuration
     {
         Task<X509Certificate2?> LoadAsync(string host, CancellationToken ct);
         Task SaveAsync(string host, X509Certificate2 cert, CancellationToken ct);
+
+        async Task<CertificateBundle?> LoadBundleAsync(string host, CancellationToken ct)
+        {
+            var certificate = await LoadAsync(host, ct).ConfigureAwait(false);
+            return certificate is null ? null : new CertificateBundle(certificate);
+        }
+
+        Task SaveBundleAsync(string host, CertificateBundle bundle, CancellationToken ct)
+            => SaveAsync(host, bundle.Certificate, ct);
+    }
+
+    public interface IVersionedCertificateStore
+    {
+        string? GetVersion(string host);
     }
 
     public interface ICertificateStoreMaintenance
@@ -14,7 +28,7 @@ namespace TruthGate_Web.Configuration
         void HardenExistingPermissions();
     }
 
-    public sealed class FileCertStore : ICertificateStore, ICertificateStoreMaintenance
+    public sealed class FileCertStore : ICertificateStore, ICertificateStoreMaintenance, IVersionedCertificateStore
     {
         private readonly string _dir;
         private readonly bool _staging;
@@ -49,6 +63,15 @@ namespace TruthGate_Web.Configuration
         }
 
         public async Task<X509Certificate2?> LoadAsync(string host, CancellationToken ct)
+            => (await LoadBundleAsync(host, ct).ConfigureAwait(false))?.Certificate;
+
+        public string? GetVersion(string host)
+        {
+            var file = new FileInfo(PathFor(host));
+            return file.Exists ? $"{file.LastWriteTimeUtc.Ticks}:{file.Length}" : null;
+        }
+
+        public async Task<CertificateBundle?> LoadBundleAsync(string host, CancellationToken ct)
         {
             EnsureDirectory();
 
@@ -67,12 +90,16 @@ namespace TruthGate_Web.Configuration
 
             HardenFile(path);
             var bytes = await File.ReadAllBytesAsync(path, ct).ConfigureAwait(false);
-            return X509CertificateLoader.LoadPkcs12(bytes, ReadOnlySpan<char>.Empty);
+            return CertificateBundle.FromPkcs12(bytes);
         }
 
-        public async Task SaveAsync(string host, X509Certificate2 cert, CancellationToken ct)
+        public Task SaveAsync(string host, X509Certificate2 cert, CancellationToken ct)
+            => SaveBundleAsync(host, new CertificateBundle(cert), ct);
+
+        public async Task SaveBundleAsync(string host, CertificateBundle bundle, CancellationToken ct)
         {
-            ArgumentNullException.ThrowIfNull(cert);
+            ArgumentNullException.ThrowIfNull(bundle);
+            var cert = bundle.Certificate;
             if (!cert.HasPrivateKey)
                 throw new InvalidOperationException($"Refusing to save certificate for '{host}' because it has no private key.");
 
@@ -85,7 +112,7 @@ namespace TruthGate_Web.Configuration
 
             try
             {
-                var bytes = cert.Export(X509ContentType.Pkcs12);
+                var bytes = bundle.ExportPkcs12();
 
                 await using (var stream = new FileStream(
                     tempPath,
@@ -103,15 +130,16 @@ namespace TruthGate_Web.Configuration
                 HardenFile(tempPath);
 
                 var persistedBytes = await File.ReadAllBytesAsync(tempPath, ct).ConfigureAwait(false);
-                using (var validation = X509CertificateLoader.LoadPkcs12(
-                    persistedBytes,
-                    ReadOnlySpan<char>.Empty))
+                using (var validation = CertificateBundle.FromPkcs12(persistedBytes))
                 {
-                    if (!validation.HasPrivateKey)
+                    if (!validation.Certificate.HasPrivateKey ||
+                        validation.Certificate.Thumbprint != cert.Thumbprint ||
+                        validation.Issuers.Count != bundle.Issuers.Count)
                         throw new InvalidOperationException(
-                            $"Persisted certificate for '{host}' lost its private key.");
+                            $"Persisted certificate for '{host}' did not retain its private key and issuer chain.");
                 }
 
+                ct.ThrowIfCancellationRequested();
                 ReplaceAtomically(tempPath, path);
                 HardenFile(path);
             }

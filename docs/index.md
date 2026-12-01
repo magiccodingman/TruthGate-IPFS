@@ -33,7 +33,7 @@ The repository documentation describes behavior that exists in the current codeb
 
 ### Management and access
 
-TruthGate provides account login, role-based users, session authentication, API-key management, and an authenticated path to the native IPFS WebUI.
+TruthGate provides account login, administrative users, session authentication, API-key management, and an authenticated path to the native IPFS WebUI.
 
 ### IPFS operations
 

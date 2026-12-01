@@ -7,6 +7,7 @@
 @inject ISnackbar Snackbar
 @rendermode InteractiveServer
 
+<ManagementSessionView>
 <MudContainer Class="py-3" MaxWidth="MudBlazor.MaxWidth.Medium">
 <div class="flex items-center justify-between mb-4">
     <MudText Typo="Typo.h3">API Keys</MudText>
@@ -41,6 +42,8 @@
     </NoRecordsContent>
 </MudTable>
 </MudContainer>
+</ManagementSessionView>
+
 @code
 {
     private List<ApiKey> _keys = new();
