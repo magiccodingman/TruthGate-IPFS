@@ -1,4 +1,4 @@
-﻿using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Primitives;
 using System.Collections.Concurrent;
 using System.Reflection.Metadata;
@@ -11,10 +11,11 @@ namespace TruthGate_Web.Utils
     public static class IpfsGateway
     {
         // ----- Cache keys -----
-        private static string LsCacheKey(string cid, string dirCanonicalLower) => $"ls:{cid}:{dirCanonicalLower}";
-        private static string ResolveCacheKey(string cid, string inputLower) => $"resolve:{cid}:{inputLower}";
+        private static string LsCacheKey(string cid, string canonicalDirectory) => $"ls:{cid}:{canonicalDirectory}";
+        private static string ResolveCacheKey(string cid, string input) => $"resolve:{cid}:{input}";
         private static string ExistsCacheKey(string cid, string corrected) => $"exists:{cid}:{corrected}";
         private static string DomainCidCacheKey(string mfsPath) => $"cid:{mfsPath}";
+        private sealed record PathResolution(bool Exists, string? Path);
         private static string LocalityCacheKey(string cid) => $"local:{cid}";
 
 
@@ -68,7 +69,7 @@ namespace TruthGate_Web.Utils
         public static async Task<string?> ResolveIpnsToCidAsync(
             string ipnsName,
             IHttpClientFactory clientFactory,
-            IApiKeyProvider keys)
+            IApiKeyProvider keys, CancellationToken ct = default)
         {
             // Sanitize: single-leaf only (no slashes/traversal)
             var safe = ToSafeLeaf(ipnsName);
@@ -80,10 +81,10 @@ namespace TruthGate_Web.Utils
             var arg = $"/ipns/{safe}";
             var rest = $"/api/v0/resolve?arg={Uri.EscapeDataString(arg)}&recursive=true";
 
-            using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, clientFactory, keys);
+            using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, clientFactory, keys, ct: ct);
             if (!res.IsSuccessStatusCode) return null;
 
-            var payload = await res.Content.ReadAsStringAsync();
+            var payload = await res.Content.ReadAsStringAsync(ct);
 
             // The HTTP API may return:
             //   1) JSON: {"Path":"/ipfs/<cid>[...optional subpath]"}
@@ -131,24 +132,24 @@ namespace TruthGate_Web.Utils
             string cid,
             int version,
             string baseEncoding,
-            IHttpClientFactory clientFactory, IApiKeyProvider keys)
+            IHttpClientFactory clientFactory, IApiKeyProvider keys, CancellationToken ct = default)
         {
             // Build the IPFS API REST (not a full URL!) that your proxy will forward.
             // Example: /api/v0/cid/format?arg=<cid>&v=1&b=base32
             var rest = $"/api/v0/cid/format?arg={Uri.EscapeDataString(cid)}&v={version}&b={Uri.EscapeDataString(baseEncoding)}";
 
-            using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, clientFactory, keys);
+            using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, clientFactory, keys, ct: ct);
             if (!res.IsSuccessStatusCode) return null;
 
-            var text = await res.Content.ReadAsStringAsync();
+            var text = await res.Content.ReadAsStringAsync(ct);
             return text.Trim(); // ipfs typically includes a trailing newline
         }
 
         private static async Task<Dictionary<string, string>?> ListDirMapAsync(
     string cid, string dirCanonical, IHttpClientFactory factory, IMemoryCache cache, TimeSpan ttl,
-    CacheMode mode = CacheMode.UseCache)
+    CacheMode mode = CacheMode.UseCache, CancellationToken ct = default)
         {
-            var key = LsCacheKey(cid, (dirCanonical ?? "").Trim('/').ToLowerInvariant());
+            var key = LsCacheKey(cid, (dirCanonical ?? "").Trim('/'));
             if (mode == CacheMode.UseCache && cache.TryGetValue(key, out Dictionary<string, string>? cached))
                 return cached;
 
@@ -157,11 +158,11 @@ namespace TruthGate_Web.Utils
             var url = $"http://127.0.0.1:5001/api/v0/ls?arg={Uri.EscapeDataString(arg)}";
 
             using var req = new HttpRequestMessage(HttpMethod.Post, url);
-            using var res = await client.SendAsync(req);
+            using var res = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!res.IsSuccessStatusCode) return null;
 
-            using var s = await res.Content.ReadAsStreamAsync();
-            using var doc = await JsonDocument.ParseAsync(s);
+            using var s = await res.Content.ReadAsStreamAsync(ct);
+            using var doc = await JsonDocument.ParseAsync(s, cancellationToken: ct);
 
             var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (doc.RootElement.TryGetProperty("Objects", out var objs) && objs.GetArrayLength() > 0)
@@ -170,7 +171,7 @@ namespace TruthGate_Web.Utils
                 {
                     var name = link.GetProperty("Name").GetString() ?? "";
                     if (!string.IsNullOrEmpty(name))
-                        dict[name.ToLowerInvariant()] = name; // lower -> actual
+                        if (!dict.TryAdd(name, name)) dict[name] = ""; // Ambiguous case variants do not resolve arbitrarily.
                 }
             }
 
@@ -186,47 +187,10 @@ namespace TruthGate_Web.Utils
 
 
 
-        // ----- Directory listing cache -----
-        private static async Task<Dictionary<string, string>?> ListDirMapCachedAsync(
-            string cid, string dirCanonical, IHttpClientFactory factory, IMemoryCache cache, TimeSpan ttl)
-        {
-            var key = LsCacheKey(cid, (dirCanonical ?? "").Trim('/').ToLowerInvariant());
-            if (cache.TryGetValue(key, out Dictionary<string, string>? cached)) return cached;
-
-            var client = factory.CreateClient();
-            var arg = string.IsNullOrWhiteSpace(dirCanonical) ? cid : $"{cid}/{dirCanonical.Trim('/')}";
-            var url = $"http://127.0.0.1:5001/api/v0/ls?arg={Uri.EscapeDataString(arg)}";
-
-            using var req = new HttpRequestMessage(HttpMethod.Post, url);
-            using var res = await client.SendAsync(req);
-            if (!res.IsSuccessStatusCode) return null;
-
-            using var s = await res.Content.ReadAsStreamAsync();
-            using var doc = await JsonDocument.ParseAsync(s);
-
-            var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (doc.RootElement.TryGetProperty("Objects", out var objs) && objs.GetArrayLength() > 0)
-            {
-                foreach (var link in objs[0].GetProperty("Links").EnumerateArray())
-                {
-                    var name = link.GetProperty("Name").GetString() ?? "";
-                    if (!string.IsNullOrEmpty(name))
-                        dict[name.ToLowerInvariant()] = name; // lower -> actual
-                }
-            }
-
-            cache.Set(key, dict, new MemoryCacheEntryOptions
-            {
-                AbsoluteExpirationRelativeToNow = ttl
-            }.AddExpirationToken(IpfsCacheIndex.GetCidToken(cid)));
-
-            return dict;
-        }
-
         // ----- Path resolution (case-insensitive) -----
         public static async Task<string?> ResolvePathCaseInsensitiveAsync(
     string cid, string rest, IHttpClientFactory factory, IMemoryCache cache, TimeSpan ttl,
-    CacheMode mode = CacheMode.UseCache)
+    CacheMode mode = CacheMode.UseCache, CancellationToken ct = default)
         {
             var decoded = Uri.UnescapeDataString(rest ?? "");
             var path = decoded.Trim('/');
@@ -239,9 +203,9 @@ namespace TruthGate_Web.Utils
             for (int i = 0; i < segments.Length; i++)
             {
                 var seg = segments[i];
-                var map = await ListDirMapAsync(cid, currentDir, factory, cache, ttl, mode);
+                var map = await ListDirMapAsync(cid, currentDir, factory, cache, ttl, mode, ct);
                 if (map is null) return null;
-                if (!map.TryGetValue(seg.ToLowerInvariant(), out var actual)) return null;
+                if (!map.TryGetValue(seg, out var actual) || string.IsNullOrEmpty(actual)) return null;
 
                 resolved.Add(actual);
                 currentDir = string.Join('/', resolved);
@@ -252,7 +216,7 @@ namespace TruthGate_Web.Utils
 
 
         public static async Task<bool> PathExistsHeadAsync(
-            string cid, string rest, int gatewayPort, IHttpClientFactory factory)
+            string cid, string rest, int gatewayPort, IHttpClientFactory factory, CancellationToken ct = default)
         {
             var client = factory.CreateClient();
             var canonical = (rest ?? string.Empty).Trim('/');
@@ -261,7 +225,7 @@ namespace TruthGate_Web.Utils
                 : $"http://127.0.0.1:{gatewayPort}/ipfs/{cid}/{canonical}";
 
             using var req = new HttpRequestMessage(HttpMethod.Head, headUrl);
-            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None);
+            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
             return resp.IsSuccessStatusCode;
         }
 
@@ -271,10 +235,10 @@ namespace TruthGate_Web.Utils
     int gatewayPort,
     IHttpClientFactory factory,
     IMemoryCache cache,
-    TimeSpan ttl)
+    TimeSpan ttl, CancellationToken ct = default)
         {
             return PathExistsInIpfsAsync(
-                cid, rest, gatewayPort, factory, cache, ttl, CacheMode.UseCache);
+                cid, rest, gatewayPort, factory, cache, ttl, CacheMode.UseCache, ct);
         }
 
 
@@ -286,48 +250,32 @@ namespace TruthGate_Web.Utils
     IHttpClientFactory factory,
     IMemoryCache cache,
     TimeSpan ttl,
-    CacheMode mode)
+    CacheMode mode, CancellationToken ct = default)
         {
             string? correctedPath = null;
 
             var input = (rest ?? string.Empty).Trim('/');
-            var inputLower = input.ToLowerInvariant();
+            // Path lookup caches retain the requested case.
             if (string.IsNullOrEmpty(input)) return (true, "");
 
             // ✅ use variables, not expression-bodied locals
             var canReadCache = (mode == CacheMode.UseCache);
             var canWriteCache = (mode != CacheMode.Bypass);
 
-            // 1) Cached resolved path?
-            if (canReadCache && cache.TryGetValue<string>(ResolveCacheKey(cid, inputLower), out var cachedResolved))
-            {
-                correctedPath = cachedResolved;
-
-                if (cache.TryGetValue<bool>(ExistsCacheKey(cid, cachedResolved), out var existsCached))
-                    return (existsCached, correctedPath);
-
-                var existsHead = await PathExistsHeadAsync(cid, cachedResolved, gatewayPort, factory);
-                if (canWriteCache)
-                {
-                    cache.Set(
-                        ExistsCacheKey(cid, cachedResolved),
-                        existsHead,
-                        Tag(new MemoryCacheEntryOptions { AbsoluteExpirationRelativeToNow = ttl }, cid: cid)
-                    );
-                }
-                return (existsHead, correctedPath);
-            }
+            // A negative hit is a first-class value, never the empty root path.
+            if (canReadCache && cache.TryGetValue<PathResolution>(ResolveCacheKey(cid, input), out var cached) && cached is not null)
+                return (cached.Exists, cached.Path);
 
             // 2) Fast HEAD as-is
-            if (await PathExistsHeadAsync(cid, input, gatewayPort, factory))
+            if (await PathExistsHeadAsync(cid, input, gatewayPort, factory, ct))
             {
                 correctedPath = input;
 
                 if (canWriteCache)
                 {
                     cache.Set(
-                        ResolveCacheKey(cid, inputLower),
-                        correctedPath,
+                        ResolveCacheKey(cid, input),
+                        new PathResolution(true, correctedPath),
                         Tag(new MemoryCacheEntryOptions { AbsoluteExpirationRelativeToNow = ttl }, cid: cid)
                     );
 
@@ -341,28 +289,28 @@ namespace TruthGate_Web.Utils
             }
 
             // 3) Slow: case-insensitive walk
-            var resolved = await ResolvePathCaseInsensitiveAsync(cid, input, factory, cache, ttl, mode);
+            var resolved = await ResolvePathCaseInsensitiveAsync(cid, input, factory, cache, ttl, mode, ct);
             if (resolved is null)
             {
                 if (canWriteCache)
                 {
                     cache.Set(
-                        ResolveCacheKey(cid, inputLower),
-                        "",
+                        ResolveCacheKey(cid, input),
+                        new PathResolution(false, null),
                         Tag(new MemoryCacheEntryOptions { AbsoluteExpirationRelativeToNow = ttl }, cid: cid)
                     );
                 }
                 return (false, null);
             }
 
-            var ok = await PathExistsHeadAsync(cid, resolved, gatewayPort, factory);
+            var ok = await PathExistsHeadAsync(cid, resolved, gatewayPort, factory, ct);
             correctedPath = ok ? resolved : null;
 
             if (canWriteCache)
             {
                 cache.Set(
-                    ResolveCacheKey(cid, inputLower),
-                    correctedPath ?? "",
+                    ResolveCacheKey(cid, input),
+                    new PathResolution(ok, correctedPath),
                     Tag(new MemoryCacheEntryOptions { AbsoluteExpirationRelativeToNow = ttl }, cid: cid)
                 );
 
@@ -378,15 +326,15 @@ namespace TruthGate_Web.Utils
 
         public static async Task<string?> GetCidForMfsPathAsync(
     string mfsFolderPath, IHttpClientFactory factory, IMemoryCache cache, TimeSpan ttl,
-    CacheMode mode = CacheMode.UseCache)
+    CacheMode mode = CacheMode.UseCache, CancellationToken ct = default)
         {
             mfsFolderPath = NormalizeMfs(mfsFolderPath);
 
             if (mode == CacheMode.UseCache)
-                return await ResolveMfsFolderToCidCachedAsync(mfsFolderPath, factory, cache, ttl);
+                return await ResolveMfsFolderToCidCachedAsync(mfsFolderPath, factory, cache, ttl, ct);
 
             // Bypass/Refresh -> hit the node directly
-            var cid = await ResolveMfsFolderToCidAsync(mfsFolderPath, factory);
+            var cid = await ResolveMfsFolderToCidAsync(mfsFolderPath, factory, ct);
 
             if (mode == CacheMode.Refresh && !string.IsNullOrWhiteSpace(cid))
             {
@@ -418,23 +366,23 @@ namespace TruthGate_Web.Utils
 
 
         public static async Task<string> EnsureMfsFolderExistsAsync(
-    string mfsFolderPath, IHttpClientFactory factory, bool aggressiveGlobalInvalidate = false)
+    string mfsFolderPath, IHttpClientFactory factory, bool aggressiveGlobalInvalidate = false, CancellationToken ct = default)
         {
             mfsFolderPath = NormalizeMfs(mfsFolderPath);
-            var existing = await ResolveMfsFolderToCidAsync(mfsFolderPath, factory);
+            var existing = await ResolveMfsFolderToCidAsync(mfsFolderPath, factory, ct);
             if (!string.IsNullOrWhiteSpace(existing)) return existing!;
 
             var client = factory.CreateClient();
             var mkUrl = $"http://127.0.0.1:5001/api/v0/files/mkdir?arg={Uri.EscapeDataString(mfsFolderPath)}&parents=true";
 
             using (var mkReq = new HttpRequestMessage(HttpMethod.Post, mkUrl))
-            using (var mkRes = await client.SendAsync(mkReq))
+            using (var mkRes = await client.SendAsync(mkReq, ct))
             {
                 if (!mkRes.IsSuccessStatusCode)
                     throw new InvalidOperationException($"mkdir failed for '{mfsFolderPath}' ({(int)mkRes.StatusCode})");
             }
 
-            var after = await ResolveMfsFolderToCidAsync(mfsFolderPath, factory);
+            var after = await ResolveMfsFolderToCidAsync(mfsFolderPath, factory, ct);
             if (string.IsNullOrWhiteSpace(after))
                 throw new InvalidOperationException($"mkdir succeeded but stat failed for '{mfsFolderPath}'");
 
@@ -450,26 +398,26 @@ namespace TruthGate_Web.Utils
 
         // Convenience for “create by names” under a base path, return end CID.
         public static Task<string> EnsureMfsFolderPathAsync(
-            string baseFolder, IEnumerable<string> names, IHttpClientFactory factory)
+            string baseFolder, IEnumerable<string> names, IHttpClientFactory factory, CancellationToken ct = default)
         {
             baseFolder = NormalizeMfs(baseFolder);
             var tail = string.Join("/", (names ?? Array.Empty<string>())
                 .Where(s => !string.IsNullOrWhiteSpace(s))
                 .Select(s => s.Trim('/')));
             var full = NormalizeMfs(baseFolder.TrimEnd('/') + "/" + tail);
-            return EnsureMfsFolderExistsAsync(full, factory);
+            return EnsureMfsFolderExistsAsync(full, factory, ct: ct);
         }
 
         public static async Task<string> RenameMfsLeafAsync(
      string currentPath, string newLeafName, IHttpClientFactory factory, bool overwriteIfExists = false,
-     bool aggressiveGlobalInvalidate = false)
+     bool aggressiveGlobalInvalidate = false, CancellationToken ct = default)
         {
             currentPath = NormalizeMfs(currentPath);
             newLeafName = (newLeafName ?? "").Trim();
             if (string.IsNullOrWhiteSpace(newLeafName))
                 throw new ArgumentException("New leaf name is required.", nameof(newLeafName));
 
-            var srcCid = await ResolveMfsFolderToCidAsync(currentPath, factory);
+            var srcCid = await ResolveMfsFolderToCidAsync(currentPath, factory, ct);
             if (string.IsNullOrWhiteSpace(srcCid))
                 throw new FileNotFoundException($"MFS path not found: {currentPath}");
 
@@ -483,19 +431,19 @@ namespace TruthGate_Web.Utils
             {
                 var rmUrl = $"http://127.0.0.1:5001/api/v0/files/rm?arg={Uri.EscapeDataString(dest)}&recursive=true";
                 using var rmReq = new HttpRequestMessage(HttpMethod.Post, rmUrl);
-                using var rmRes = await client.SendAsync(rmReq);
+                using var rmRes = await client.SendAsync(rmReq, ct);
                 // ignore non-2xx; dest might not exist
             }
 
             var mvUrl = $"http://127.0.0.1:5001/api/v0/files/mv?arg={Uri.EscapeDataString(currentPath)}&arg={Uri.EscapeDataString(dest)}&parents=true";
             using (var mvReq = new HttpRequestMessage(HttpMethod.Post, mvUrl))
-            using (var mvRes = await client.SendAsync(mvReq))
+            using (var mvRes = await client.SendAsync(mvReq, ct))
             {
                 if (!mvRes.IsSuccessStatusCode)
                     throw new IOException($"Rename failed: {currentPath} -> {dest} ({(int)mvRes.StatusCode})");
             }
 
-            var newCid = await ResolveMfsFolderToCidAsync(dest, factory);
+            var newCid = await ResolveMfsFolderToCidAsync(dest, factory, ct);
             if (string.IsNullOrWhiteSpace(newCid))
                 throw new IOException($"Rename succeeded but stat failed for destination: {dest}");
 
@@ -513,59 +461,61 @@ namespace TruthGate_Web.Utils
 
         // ----- MFS folder to root CID (with cache), and local presence checks -----
         public static async Task<string?> ResolveMfsFolderToCidCachedAsync(
-            string mfsFolderPath, IHttpClientFactory factory, IMemoryCache cache, TimeSpan ttl)
+            string mfsFolderPath, IHttpClientFactory factory, IMemoryCache cache, TimeSpan ttl, CancellationToken ct = default)
         {
             if (cache.TryGetValue<string>(DomainCidCacheKey(mfsFolderPath), out var cached))
                 return cached;
 
-            var cid = await ResolveMfsFolderToCidAsync(mfsFolderPath, factory);
+            var cid = await ResolveMfsFolderToCidAsync(mfsFolderPath, factory, ct);
             if (!string.IsNullOrWhiteSpace(cid))
             {
                 cache.Set(DomainCidCacheKey(mfsFolderPath), cid!,
                     new MemoryCacheEntryOptions
                     {
                         AbsoluteExpirationRelativeToNow = ttl
-                    }.AddExpirationToken(IpfsCacheIndex.GetMfsToken(mfsFolderPath)) // tag by MFS path
+                    }.AddExpirationToken(IpfsCacheIndex.GetGlobalToken())
+                     .AddExpirationToken(IpfsCacheIndex.GetMfsToken(mfsFolderPath)) // tag by MFS path
                      .AddExpirationToken(IpfsCacheIndex.GetCidToken(cid!)));       // and by CID for good measure
             }
             return cid;
         }
 
         public static async Task<bool> IsCidLocalCachedAsync(
-            string cid, IHttpClientFactory factory, IMemoryCache cache, TimeSpan ttl)
+            string cid, IHttpClientFactory factory, IMemoryCache cache, TimeSpan ttl, CancellationToken ct = default)
         {
             if (cache.TryGetValue<bool>(LocalityCacheKey(cid), out var cached))
                 return cached;
 
-            var isLocal = await IsCidLocalAsync(cid, factory);
+            var isLocal = await IsCidLocalAsync(cid, factory, ct);
             cache.Set(LocalityCacheKey(cid), isLocal,
                 new MemoryCacheEntryOptions
                 {
                     AbsoluteExpirationRelativeToNow = ttl
-                }.AddExpirationToken(IpfsCacheIndex.GetCidToken(cid)));
+                }.AddExpirationToken(IpfsCacheIndex.GetGlobalToken())
+                 .AddExpirationToken(IpfsCacheIndex.GetCidToken(cid)));
 
             return isLocal;
         }
 
         public static async Task<string?> ResolveMfsFolderToCidAsync(
-            string mfsFolderPath, IHttpClientFactory factory)
+            string mfsFolderPath, IHttpClientFactory factory, CancellationToken ct = default)
         {
             var client = factory.CreateClient();
             var url = $"http://127.0.0.1:5001/api/v0/files/stat?arg={Uri.EscapeDataString(mfsFolderPath)}";
 
             using var req = new HttpRequestMessage(HttpMethod.Post, url);
-            using var res = await client.SendAsync(req);
+            using var res = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!res.IsSuccessStatusCode) return null;
 
-            using var s = await res.Content.ReadAsStreamAsync();
-            using var doc = await JsonDocument.ParseAsync(s);
+            using var s = await res.Content.ReadAsStreamAsync(ct);
+            using var doc = await JsonDocument.ParseAsync(s, cancellationToken: ct);
             if (doc.RootElement.TryGetProperty("Hash", out var hashProp))
                 return hashProp.GetString();
 
             return null;
         }
 
-        public static async Task<bool> IsCidLocalAsync(string cid, IHttpClientFactory factory)
+        public static async Task<bool> IsCidLocalAsync(string cid, IHttpClientFactory factory, CancellationToken ct = default)
         {
             var client = factory.CreateClient();
 
@@ -573,7 +523,7 @@ namespace TruthGate_Web.Utils
             {
                 var url = $"http://127.0.0.1:5001/api/v0/pin/ls?arg={Uri.EscapeDataString(cid)}";
                 using var req = new HttpRequestMessage(HttpMethod.Post, url);
-                using var res = await client.SendAsync(req);
+                using var res = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
                 if (res.IsSuccessStatusCode) return true;
             }
 
@@ -581,195 +531,165 @@ namespace TruthGate_Web.Utils
             {
                 var url = $"http://127.0.0.1:5001/api/v0/block/stat?arg={Uri.EscapeDataString(cid)}";
                 using var req = new HttpRequestMessage(HttpMethod.Post, url);
-                using var res = await client.SendAsync(req);
+                using var res = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
                 if (res.IsSuccessStatusCode) return true;
             }
 
             return false;
         }
 
-        // ----- Proxy -----
-        public static async Task<bool> Proxy(
-    HttpContext context,
-    string targetUri,
-    IHttpClientFactory clientFactory,
-    bool rewriteIndexForCid = false,
-    string? basePrefix = null, bool isStaticUrl = true) // e.g. "/ipfs/<cid>/" or "/ipns/<name>/"
+        // ----- Streaming transport and final-response delivery -----
+        public static bool IsHopByHopHeader(string name) => name.Equals("Connection", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Keep-Alive", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Proxy-Authenticate", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("TE", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Trailer", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Upgrade", StringComparison.OrdinalIgnoreCase);
+
+        private static bool IsCredentialHeader(string name) =>
+            name.Equals("Cookie", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("Authorization", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("X-API-Key", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("X-Admin-Key", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals(TruthGate_Web.Security.BrowserRequestSecurity.HeaderName, StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("Origin", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("Referer", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>Open upstream headers without touching the outward response, so a retry remains possible.</summary>
+        public static async Task<HttpResponseMessage> OpenResponseAsync(HttpContext context, string targetUri,
+            IHttpClientFactory clientFactory, bool forwardConditionals = true)
         {
-            var method = context.Request.Method;
-            var client = clientFactory.CreateClient();
-
-            // Build outbound request
-            HttpContent? content = null;
-            if (!HttpMethods.IsGet(method) && !HttpMethods.IsHead(method))
+            using var request = new HttpRequestMessage(new HttpMethod(context.Request.Method), targetUri);
+            var detection = context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpRequestBodyDetectionFeature>();
+            var hasBody = detection?.CanHaveBody ?? (context.Request.ContentLength > 0 ||
+                (!HttpMethods.IsGet(context.Request.Method) && !HttpMethods.IsHead(context.Request.Method) &&
+                 context.Request.ContentLength != 0));
+            if (hasBody)
             {
-                content = (context.Request.ContentLength is null or 0)
-                    ? new StringContent("")
-                    : new StreamContent(context.Request.Body);
+                request.Content = new StreamContent(new TruthGate_Web.Models.NonDisposingStream(context.Request.Body));
+                if (context.Request.ContentLength is long length) request.Content.Headers.ContentLength = length;
             }
-
-            var forwardRequest = new HttpRequestMessage(new HttpMethod(method), targetUri)
-            {
-                Content = content
-            };
-
-            // Copy headers minus conditionals ...
-            static bool IsConditionalHeader(string key) =>
-                key.Equals("If-None-Match", StringComparison.OrdinalIgnoreCase) ||
-                key.Equals("If-Modified-Since", StringComparison.OrdinalIgnoreCase) ||
-                key.Equals("If-Match", StringComparison.OrdinalIgnoreCase) ||
-                key.Equals("If-Unmodified-Since", StringComparison.OrdinalIgnoreCase) ||
-                key.Equals("If-Range", StringComparison.OrdinalIgnoreCase) ||
-                key.Equals("Cache-Control", StringComparison.OrdinalIgnoreCase) ||
-                key.Equals("Pragma", StringComparison.OrdinalIgnoreCase);
-
+            var connectionHeaders = context.Request.Headers.Connection.ToString()
+                .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var header in context.Request.Headers)
             {
-                if (header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase)) continue;
-                if (IsConditionalHeader(header.Key)) continue;
-                if (!forwardRequest.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray()))
-                    forwardRequest.Content?.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray());
+                if (header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
+                    header.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
+                    IsHopByHopHeader(header.Key) || connectionHeaders.Contains(header.Key) || IsCredentialHeader(header.Key)) continue;
+                if (!forwardConditionals && (header.Key.StartsWith("If-", StringComparison.OrdinalIgnoreCase) ||
+                    header.Key.Equals("Range", StringComparison.OrdinalIgnoreCase))) continue;
+                if (!request.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray()))
+                    request.Content?.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray());
             }
-            client.Timeout = TimeSpan.FromHours(2);
-            using var responseMessage = await client.SendAsync(
-                forwardRequest,
-                HttpCompletionOption.ResponseHeadersRead,
-                context.RequestAborted);
+            return await clientFactory.CreateClient("TruthGate.Gateway").SendAsync(
+                request, HttpCompletionOption.ResponseHeadersRead, context.RequestAborted);
+        }
 
-            context.Response.StatusCode = (int)responseMessage.StatusCode;
+        public static async Task<bool> Proxy(HttpContext context, string targetUri, IHttpClientFactory clientFactory,
+            bool rewriteIndexForCid = false, string? basePrefix = null, bool isStaticUrl = false,
+            bool trustedWebUi = false)
+        {
+            using var response = await OpenResponseAsync(context, targetUri, clientFactory, !rewriteIndexForCid);
+            return await WriteResponseAsync(context, response, rewriteIndexForCid, basePrefix, isStaticUrl, trustedWebUi);
+        }
 
-            // Copy response headers first (we may override later)
-            foreach (var header in responseMessage.Headers)
+        public static async Task<bool> WriteResponseAsync(HttpContext context, HttpResponseMessage response,
+            bool rewriteIndexForCid = false, string? basePrefix = null, bool isStaticUrl = false,
+            bool trustedWebUi = false, string? mappedCid = null)
+        {
+            if (rewriteIndexForCid && response.StatusCode == System.Net.HttpStatusCode.PartialContent &&
+                response.Content.Headers.ContentType?.MediaType?.Contains("text/html", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                context.Response.StatusCode = StatusCodes.Status502BadGateway;
+                context.Response.Headers.CacheControl = "private, no-store";
+                context.Response.ContentType = "text/plain; charset=utf-8";
+                if (!HttpMethods.IsHead(context.Request.Method))
+                    await context.Response.WriteAsync("The upstream gateway returned incomplete HTML.", context.RequestAborted);
+                return false;
+            }
+            context.Response.StatusCode = (int)response.StatusCode;
+            var connectionHeaders = response.Headers.Connection.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var header in response.Headers.Concat(response.Content.Headers))
+            {
+                if (IsHopByHopHeader(header.Key) || connectionHeaders.Contains(header.Key) ||
+                    header.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase) ||
+                    header.Key.StartsWith("Access-Control-", StringComparison.OrdinalIgnoreCase) ||
+                    header.Key.Equals("Service-Worker-Allowed", StringComparison.OrdinalIgnoreCase) ||
+                    (trustedWebUi && header.Key.Equals("Content-Security-Policy", StringComparison.OrdinalIgnoreCase))) continue;
                 context.Response.Headers[header.Key] = header.Value.ToArray();
-            foreach (var header in responseMessage.Content.Headers)
-                context.Response.Headers[header.Key] = header.Value.ToArray();
-
-
-            // CACHE POLICY
-            var reqPath = context.Request.Path.Value ?? string.Empty;
-            var ct = context.Response.ContentType ?? responseMessage.Content.Headers.ContentType?.ToString() ?? "";
-            var file = reqPath.AsSpan(); 
-
-            bool IsHtmlShell() =>
-                ct.Contains("text/html", StringComparison.OrdinalIgnoreCase) ||
-                reqPath.EndsWith("/index.html", StringComparison.OrdinalIgnoreCase) ||
-                reqPath.EndsWith("\\index.html", StringComparison.OrdinalIgnoreCase);
-
-            bool IsDescriptor() =>
-                reqPath.EndsWith("app.webmanifest", StringComparison.OrdinalIgnoreCase) ||
-                reqPath.EndsWith("manifest.json", StringComparison.OrdinalIgnoreCase) ||
-                reqPath.EndsWith("blazor.boot.json", StringComparison.OrdinalIgnoreCase) ||
-                reqPath.EndsWith("service-worker-assets.js", StringComparison.OrdinalIgnoreCase) ||
-                reqPath.EndsWith("asset-manifest.json", StringComparison.OrdinalIgnoreCase) ||      // CRA
-                reqPath.EndsWith("vite-manifest.json", StringComparison.OrdinalIgnoreCase) ||       // Vite
-                reqPath.Contains("/_next/", StringComparison.OrdinalIgnoreCase) && reqPath.EndsWith("build-manifest.json", StringComparison.OrdinalIgnoreCase); // Next.js
-
-            bool IsServiceWorker() =>
-                reqPath.EndsWith("service-worker.js", StringComparison.OrdinalIgnoreCase) ||
-                reqPath.EndsWith("sw.js", StringComparison.OrdinalIgnoreCase);
-
-            bool IsWasmOrDll() =>
-                reqPath.EndsWith(".wasm", StringComparison.OrdinalIgnoreCase) ||
-                reqPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
-
-            bool IsUpdateCritical() => IsHtmlShell() || IsDescriptor() || IsServiceWorker();
-
-            // Helper: overwrite Cache-Control cleanly
-            void SetCache(string value)
-            {
-                context.Response.Headers["Cache-Control"] = value;
-                context.Response.Headers.Remove("Pragma");
             }
+            context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+            var isApi = context.Request.Path.StartsWithSegments("/api/v0", StringComparison.OrdinalIgnoreCase);
+            var mediaType = response.Content.Headers.ContentType?.MediaType ?? "";
+            var rewrite = rewriteIndexForCid && mediaType.Contains("text/html", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(basePrefix) && response.IsSuccessStatusCode;
+            var cacheable = response.IsSuccessStatusCode || response.StatusCode == System.Net.HttpStatusCode.NotModified;
+            context.Response.Headers.CacheControl = isApi || !cacheable || rewrite
+                ? "private, no-store"
+                : isStaticUrl
+                    ? (context.User.Identity?.IsAuthenticated == true ? "private" : "public") + ", max-age=31536000, immutable"
+                    : "no-cache, max-age=0, must-revalidate";
+            context.Response.Headers.Remove("Pragma");
 
-            // Apply the rules:
-            if (IsUpdateCritical() || IsWasmOrDll())
+            if (context.Response.Headers.TryGetValue("Location", out var locations) &&
+                Uri.TryCreate(locations.FirstOrDefault(), UriKind.Absolute, out var location) && location.IsLoopback)
             {
-                SetCache("no-cache, must-revalidate");
+                context.Response.Headers.Location = location.PathAndQuery + location.Fragment;
             }
-            else if (isStaticUrl)
+            if (!string.IsNullOrEmpty(mappedCid) && context.Response.Headers.TryGetValue("Location", out var mappedLocation))
             {
-                SetCache("public, max-age=86400, must-revalidate");
-            }
-
-            // Hop-by-hop cleanup
-            context.Response.Headers.Remove("transfer-encoding");
-            context.Response.Headers.Remove("Connection");
-            context.Response.Headers.Remove("Keep-Alive");
-            context.Response.Headers.Remove("Proxy-Authenticate");
-            context.Response.Headers.Remove("Proxy-Authorization");
-            context.Response.Headers.Remove("TE");
-            context.Response.Headers.Remove("Trailer");
-            context.Response.Headers.Remove("Upgrade");
-
-            // CORS
-            context.Response.Headers["Access-Control-Allow-Origin"] = "*";
-            context.Response.Headers["Access-Control-Allow-Headers"] = "*";
-            context.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS";
-
-            // Location rewrite (your existing code)
-            if (context.Response.Headers.TryGetValue("Location", out var locations) && locations.Count > 0)
-            {
-                if (Uri.TryCreate(locations[0], UriKind.Absolute, out var locUri))
+                var prefix = "/ipfs/" + mappedCid;
+                var value = mappedLocation.ToString();
+                if (value == prefix || value.StartsWith(prefix + "/", StringComparison.Ordinal) ||
+                    value.StartsWith(prefix + "?", StringComparison.Ordinal) || value.StartsWith(prefix + "#", StringComparison.Ordinal))
                 {
-                    if ((locUri.Host.Equals("127.0.0.1") || locUri.Host.Equals("localhost")) && locUri.IsAbsoluteUri)
-                    {
-                        var builder = new UriBuilder
-                        {
-                            Scheme = context.Request.Scheme,
-                            Host = context.Request.Host.Host,
-                            Port = context.Request.Host.Port ?? -1,
-                            Path = locUri.AbsolutePath,
-                            Query = locUri.Query
-                        };
-                        context.Response.Headers["Location"] = builder.Uri.ToString();
-                    }
+                    var relative = value[prefix.Length..];
+                    context.Response.Headers.Location = relative.StartsWith('/') ? relative : "/" + relative;
                 }
             }
 
-            var isOk = (int)responseMessage.StatusCode < 400;
-
-            if (responseMessage.StatusCode == System.Net.HttpStatusCode.NotModified ||
-                HttpMethods.IsHead(method))
+            // HEAD describes the representation GET would send. Rewriting changes its
+            // validators, encoding and length; remove those before the body-free return.
+            if (rewrite)
             {
-                await context.Response.CompleteAsync();
-                return isOk;
-            }
-
-            // --- Conditional HTML index rewriting ---
-            var contentType = responseMessage.Content.Headers.ContentType?.MediaType ?? "";
-            var isHtml = contentType.Contains("text/html", StringComparison.OrdinalIgnoreCase);
-
-            if (rewriteIndexForCid && isHtml && !string.IsNullOrWhiteSpace(basePrefix))
-            {
-                var html = await responseMessage.Content.ReadAsStringAsync(context.RequestAborted);
-
-                // Insert <base> for everything else
-                if (!html.Contains("<base", StringComparison.OrdinalIgnoreCase))
-                    html = InjectAfterHead(html, $"<base href=\"{basePrefix}\" />");
-
-                // 1) Rewrite root-relative attributes to include the base, EXCEPT .json/.js (we'll handle those next)
-                html = RewriteRootRelativeAttributesButSkipJsonJs(html, basePrefix);
-
-                // 2) For any .json or .js in href/src/action, force ABSOLUTE-ROOT path and append tgcid + ts.
-                html = AppendQueryForJsonJsKeepOrigin(html, basePrefix);
-
-                // 3) Early cleanup (SW + caches + IndexedDB) BEFORE anything else runs
-                html = InjectBeforeHeadEnd(html, ServiceWorkerAndStorageCleanupScript());
-
-                // 4) Runtime patch for fetch/XHR/WS and 127.0.0.1 block (aware of ?tgcid)
-                html = InjectBeforeBodyEnd(html, RuntimePrefixScript(basePrefix));
-
-                var bytes = System.Text.Encoding.UTF8.GetBytes(html);
-                context.Response.Headers["Content-Length"] = bytes.Length.ToString();
+                foreach (var header in new[] { "ETag", "Last-Modified", "Content-Length", "Content-Range",
+                    "Content-Encoding", "Accept-Ranges", "Content-MD5", "Content-Digest", "Digest", "Repr-Digest" })
+                    context.Response.Headers.Remove(header);
                 context.Response.ContentType = "text/html; charset=utf-8";
-                await context.Response.Body.WriteAsync(bytes, 0, bytes.Length, context.RequestAborted);
-                return isOk;
             }
+            var ok = (int)response.StatusCode < 400;
+            if (response.StatusCode == System.Net.HttpStatusCode.NotModified ||
+                response.StatusCode == System.Net.HttpStatusCode.NoContent || HttpMethods.IsHead(context.Request.Method)) return ok;
 
-
-            // Default: stream body through untouched
-            await responseMessage.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
-            return isOk;
+            if (rewrite)
+            {
+                var html = await response.Content.ReadAsStringAsync(context.RequestAborted);
+                html = System.Text.RegularExpressions.Regex.Replace(html, "<base\\b[^>]*>", "",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                html = RewriteRootRelativeAttributes(html, basePrefix!);
+                // Keep all relative assets on the supported /ipfs or /ipns route. No root-query workaround.
+                var csrf = trustedWebUi
+                    ? context.RequestServices.GetRequiredService<Microsoft.AspNetCore.Antiforgery.IAntiforgery>()
+                        .GetAndStoreTokens(context).RequestToken
+                    : null;
+                html = InjectAfterHead(html, $"<base href=\"{System.Net.WebUtility.HtmlEncode(basePrefix)}\" />\n" +
+                    RuntimePrefixScript(basePrefix!, csrf));
+                // Never unregister another application's workers or delete its browser storage.
+                context.Response.Headers.Remove("ETag");
+                context.Response.Headers.Remove("Last-Modified");
+                context.Response.Headers.Remove("Content-Range");
+                context.Response.Headers.Remove("Content-Encoding");
+                var bytes = System.Text.Encoding.UTF8.GetBytes(html);
+                context.Response.ContentLength = bytes.Length;
+                context.Response.ContentType = "text/html; charset=utf-8";
+                await context.Response.Body.WriteAsync(bytes, context.RequestAborted);
+                return ok;
+            }
+            await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
+            return ok;
         }
 
         // --- Small HTML helpers (no external deps) ---
@@ -781,13 +701,6 @@ namespace TruthGate_Web.Utils
             var close = html.IndexOf(">", idx);
             if (close < 0) return html;
             return html.Insert(close + 1, "\n" + inject + "\n");
-        }
-
-        static string InjectBeforeBodyEnd(string html, string inject)
-        {
-            var idx = html.LastIndexOf("</body", StringComparison.OrdinalIgnoreCase);
-            if (idx < 0) return html + inject; // no closing body tag, just append
-            return html.Insert(idx, "\n" + inject + "\n");
         }
 
         // Replace href="/..." | src="/..." | action="/..." with the CID/IPNS prefix.
@@ -802,289 +715,66 @@ namespace TruthGate_Web.Utils
                 // attr="/..."
                 html = System.Text.RegularExpressions.Regex.Replace(
                     html,
-                    $@"(?i)\b{attr}\s*=\s*""/(?!ipfs/|ipns/)([^""]*)""",
+                    $@"(?i)\b{attr}\s*=\s*""/(?!/|ipfs/|ipns/|api/v0/)([^""]*)""",
                     $"{attr}=\"{prefix}$1\"");
 
                 // attr='/...'
                 html = System.Text.RegularExpressions.Regex.Replace(
                     html,
-                    $@"(?i)\b{attr}\s*=\s*'/(?!ipfs/|ipns/)([^']*)'",
+                    $@"(?i)\b{attr}\s*=\s*'/(?!/|ipfs/|ipns/|api/v0/)([^']*)'",
                     $"{attr}='{prefix}$1'");
             }
             return html;
         }
 
-        static string InjectBeforeHeadEnd(string html, string inject)
+        static string RuntimePrefixScript(string basePrefix, string? csrfToken = null)
         {
-            var idx = html.LastIndexOf("</head", StringComparison.OrdinalIgnoreCase);
-            if (idx < 0) return inject + html; // no <head>, prepend
-            return html.Insert(idx, "\n" + inject + "\n");
-        }
-
-        // Rewrite href/src/action that start with "/" BUT SKIP .json/.js
-        static string RewriteRootRelativeAttributesButSkipJsonJs(string html, string prefix)
-        {
-            string[] attrs = { "href", "src", "action" };
-            foreach (var attr in attrs)
-            {
-                // double-quoted
-                html = System.Text.RegularExpressions.Regex.Replace(
-                    html,
-                    $@"(?ix)
-               \b{attr}\s*=\s*""/(?!ipfs/|ipns/)([^""]+?)""   # root-relative
-               (?![^""]*\.(?:json|js)"" )                    # but not ending with .json or .js
-            ",
-                    m => {
-                        var url = m.Groups[1].Value; // without leading slash
-                        return $"{attr}=\"{prefix}{url}\"";
-                    });
-
-                // single-quoted
-                html = System.Text.RegularExpressions.Regex.Replace(
-                    html,
-                    $@"(?ix)
-               \b{attr}\s*=\s*'/(?!ipfs/|ipns/)([^']+?)'      # root-relative
-               (?![^']*\.(?:json|js)' )                       # but not ending with .json or .js
-            ",
-                    m => {
-                        var url = m.Groups[1].Value;
-                        return $"{attr}='{prefix}{url}'";
-                    });
-            }
-            return html;
-        }
-
-        // For any href/src/action that points to *.json or *.js,
-        // leave it same-origin (force absolute-root) and append ?tgcid=<cid>&ts=<unix>
-        // Use this instead of the previous AppendQueryForJsonJsKeepOrigin
-        // unchanged signature, just ensure it ALWAYS outputs "/<path>?...":
-        static string AppendQueryForJsonJsKeepOrigin(string html, string basePrefix)
-        {
-            var (qKey, qVal) = ExtractIdKeyAndValueFromBase(basePrefix);
-            var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
-
-            string AddOrAppendPreservingQuery(string url)
-            {
-                var u = (url ?? "").Trim();
-
-                // leave absolute http(s) alone
-                if (u.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                    u.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-                    return url;
-
-                // *** Force absolute-root, collapsing "./" and extra "/" ***
-                u = "/" + u.TrimStart('.', '/');
-
-                // split, merge query, add tgcid/tgipns + ts
-                string path, query;
-                var qIdx = u.IndexOf('?', StringComparison.Ordinal);
-                if (qIdx >= 0) { path = u[..qIdx]; query = u[(qIdx + 1)..]; }
-                else { path = u; query = string.Empty; }
-
-                var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                if (!string.IsNullOrEmpty(query))
-                {
-                    foreach (var part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
-                    {
-                        var k = part; var v = "";
-                        var i = part.IndexOf('=');
-                        if (i >= 0) { k = part[..i]; v = part[(i + 1)..]; }
-                        dict[Uri.UnescapeDataString(k)] = Uri.UnescapeDataString(v);
-                    }
-                }
-                dict[qKey] = qVal;
-                dict["ts"] = ts;
-
-                var rebuilt = string.Join("&", dict.Select(kv =>
-                    string.IsNullOrEmpty(kv.Value) ? Uri.EscapeDataString(kv.Key)
-                                                   : $"{Uri.EscapeDataString(kv.Key)}={Uri.EscapeDataString(kv.Value)}"));
-
-                return $"{path}?{rebuilt}";
-            }
-
-            string[] attrs = { "href", "src", "action" };
-            foreach (var attr in attrs)
-            {
-                // double-quoted
-                html = System.Text.RegularExpressions.Regex.Replace(
-                    html,
-                    $@"(?ix)\b{attr}\s*=\s*""([^""]*\.(?:json|js|webmanifest)(?:\?[^""]*)?)""",
-                    m => $"{attr}=\"{AddOrAppendPreservingQuery(m.Groups[1].Value)}\"");
-
-                // single-quoted
-                html = System.Text.RegularExpressions.Regex.Replace(
-                    html,
-                    $@"(?ix)\b{attr}\s*=\s*'([^']*\.(?:json|js|webmanifest)(?:\?[^']*)?)'",
-                    m => $"{attr}='{AddOrAppendPreservingQuery(m.Groups[1].Value)}'");
-            }
-            return html;
-        }
-
-
-
-        // Decide query key + value based on /ipfs/<cid>/ vs /ipns/<name>/
-        static (string key, string value) ExtractIdKeyAndValueFromBase(string basePrefix)
-        {
-            var parts = basePrefix.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length >= 2)
-            {
-                if (parts[0].Equals("ipfs", StringComparison.OrdinalIgnoreCase))
-                    return ("tgcid", parts[1]);
-                if (parts[0].Equals("ipns", StringComparison.OrdinalIgnoreCase))
-                    return ("tgipns", parts[1]);
-            }
-            return ("tgcid", ""); // fallback (shouldn’t happen if basePrefix is correct)
-        }
-
-        static string ServiceWorkerAndStorageCleanupScript() => @"
+            var header = TruthGate_Web.Security.BrowserRequestSecurity.HeaderName;
+            return $$"""
 <script>
-(function() {
-  // Unregister all service workers ASAP
-  if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
-    navigator.serviceWorker.getRegistrations().then(function(regs) {
-      regs.forEach(function(r){ r.unregister().catch(()=>{}); });
-    }).catch(()=>{});
-  }
-
-  // Clear Cache Storage
-  if (window.caches && caches.keys) {
-    caches.keys().then(function(keys){
-      return Promise.all(keys.map(function(k){ return caches.delete(k); }));
-    }).catch(()=>{});
-  }
-
-  // Nuke IndexedDB databases (best-effort)
-  try {
-    if (indexedDB.databases) {
-      indexedDB.databases().then(function(list){
-        (list || []).forEach(function(db){
-          if (db && db.name) { try { indexedDB.deleteDatabase(db.name); } catch(e){} }
-        });
-      }).catch(()=>{});
+(function () {
+  const base = {{System.Text.Json.JsonSerializer.Serialize(basePrefix)}};
+  const token = {{System.Text.Json.JsonSerializer.Serialize(csrfToken)}};
+  const header = {{System.Text.Json.JsonSerializer.Serialize(header)}};
+  function target(raw) {
+    const value = String(raw);
+    const url = new URL(value, document.baseURI);
+    if ((url.hostname === 'localhost' || url.hostname === '127.0.0.1') && url.port === '5001') {
+      if (!token || !url.pathname.startsWith('/api/v0/')) throw new Error('Unsupported local node request');
+      return new URL(url.pathname + url.search, location.origin);
     }
-  } catch(e) { /* older browsers */ }
+    if (url.origin !== location.origin) return url;
+    if (url.pathname.startsWith('/api/v0/') || url.pathname.startsWith('/ipfs/') || url.pathname.startsWith('/ipns/')) return url;
+    return new URL(base + url.pathname.replace(/^\//, '') + url.search + url.hash, location.origin);
+  }
+  function isRpc(url) { return token && url.origin === location.origin && url.pathname.startsWith('/api/v0/'); }
+  const originalFetch = window.fetch.bind(window);
+  window.fetch = function (input, init) {
+    try {
+      const source = input instanceof Request ? input.url : input;
+      const url = target(source);
+      let request = input instanceof Request ? new Request(url, input) : new Request(url, init);
+      if (input instanceof Request && init) request = new Request(request, init);
+      if (isRpc(url)) {
+        const headers = new Headers(request.headers); headers.set(header, token);
+        request = new Request(request, { headers, credentials: 'same-origin' });
+      }
+      return originalFetch(request);
+    } catch (error) { return Promise.reject(error); }
+  };
+  const originalOpen = XMLHttpRequest.prototype.open;
+  const originalSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (method, raw, ...args) {
+    const url = target(raw); this.__truthGateRpc = !!isRpc(url);
+    return originalOpen.call(this, method, url.href, ...args);
+  };
+  XMLHttpRequest.prototype.send = function (body) {
+    if (this.__truthGateRpc) this.setRequestHeader(header, token);
+    return originalSend.call(this, body);
+  };
 })();
-</script>";
-
-
-        static string RuntimePrefixScript(string basePrefix)
-        {
-            return $@"
-<script>
-(function() {{
-  var BASE = {System.Text.Json.JsonSerializer.Serialize(basePrefix)};
-
-  function isBlockedLocal(u) {{
-    return typeof u === 'string' &&
-           (u.startsWith('http://127.0.0.1:5001') || u.startsWith('https://127.0.0.1:5001') ||
-            u.startsWith('http://localhost:5001') || u.startsWith('https://localhost:5001'));
-  }}
-
-  function isJsonJs(u) {{
-    return /\\.(json|js)(\\?|$)/i.test(u);
-  }}
-
-  function hasTgcid(u) {{
-    return /[?&]tgcid=/.test(u);
-  }}
-
-  function qualify(u) {{
-  try {{
-    if (!u || typeof u !== 'string') return u;
-
-    if (isBlockedLocal(u)) throw new Error('Blocked request to local node');
-
-    // Absolute http(s): leave alone
-    if (u.startsWith('http://') || u.startsWith('https://')) return u;
-
-    // JSON/JS (and URLs already carrying tgcid/tgipns):
-    // - If already root-absolute, return as-is.
-    // - If relative (e.g., ""./manifest.json""), force to ""/manifest.json""
-    if (isJsonJs(u) || hasTgcid(u)) {{
-      if (u.startsWith('/')) return u;
-      return '/' + u.replace(/^[./]+/, '');
-    }}
-
-    // Already ipfs/ipns to leave
-    if (u.startsWith('/ipfs/') || u.startsWith('/ipns/')) return u;
-
-    // Non JSON/JS: route under BASE
-    if (u.startsWith('/')) return BASE + u.substring(1);
-    return BASE + u;
-  }} catch (e) {{
-    console.warn(e.message || e, u);
-    return '';
-  }}
-}}
-
-
-  // fetch
-  var _fetch = window.fetch;
-  window.fetch = function(input, init) {{
-    try {{
-      if (typeof input === 'string') {{
-        input = qualify(input);
-        if (!input) return Promise.reject('Blocked request');
-      }} else if (input && input.url) {{
-        var newUrl = qualify(input.url);
-        if (!newUrl) return Promise.reject('Blocked request');
-        input = new Request(newUrl, input);
-      }}
-    }} catch (e) {{ return Promise.reject(e); }}
-    return _fetch(input, init);
-  }};
-
-  // XHR
-  var _open = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function(method, url, async, user, pass) {{
-    var newUrl = qualify(url);
-    if (!newUrl) throw new Error('Blocked XHR request');
-    return _open.call(this, method, newUrl, async, user, pass);
-  }};
-
-  // WebSocket
-  var _WS = window.WebSocket;
-  window.WebSocket = function(url, protocols) {{
-    if (isBlockedLocal(url)) throw new Error('Blocked WebSocket to local node');
-    var q = qualify(url);
-    if (!q) throw new Error('Blocked WebSocket request');
-    if (q.startsWith('http')) q = q.replace(/^http(s?):/i, 'ws$1:');
-    return new _WS(q, protocols);
-  }};
-
-  // Anchor clicks (respect ?tgcid URLs and block localhost)
-  document.addEventListener('click', function(ev) {{
-    var a = ev.target.closest && ev.target.closest('a[href]');
-    if (!a) return;
-    var href = a.getAttribute('href');
-    if (!href) return;
-
-    if (isBlockedLocal(href)) {{
-      ev.preventDefault();
-      console.warn('Blocked navigation to local node:', href);
-      return;
-    }}
-
-    // Absolute external stays
-    if (href.startsWith('http://') || href.startsWith('https://')) return;
-
-    // JSON/JS or ?tgcid : leave as-is (root-absolute expected)
-    if (/\\.(json|js)(\\?|$)/i.test(href) || /[?&]tgcid=/.test(href)) return;
-
-    if (href.startsWith('/') || !href.startsWith('#')) {{
-      ev.preventDefault();
-      var dest = qualify(href);
-      if (dest) window.location.assign(dest);
-    }}
-  }}, true);
-
-}})();
-</script>";
+</script>
+""";
         }
-
-
-
-
     }
-
 }

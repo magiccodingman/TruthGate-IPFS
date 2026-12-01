@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using TruthGate_Web.Models;
 
@@ -9,228 +9,208 @@ namespace TruthGate_Web.Services
         /// <summary>Returns a deep copy snapshot of the current config.</summary>
         Config Get();
 
-        /// <summary>Saves the provided config (replaces in-memory & file, atomic write).</summary>
+        /// <summary>Persists a detached snapshot, then publishes it to readers.</summary>
         Task SaveAsync(Config newConfig, CancellationToken ct = default);
 
-        /// <summary>Mutate & persist in one locked step.</summary>
+        /// <summary>Mutates and persists one snapshot while serializing writers.</summary>
         Task UpdateAsync(Action<Config> mutator, CancellationToken ct = default);
 
-        /// <summary>Full resolved absolute path to the config file.</summary>
         string ConfigPath { get; }
     }
 
-    public sealed class ConfigService : IConfigService, IHostedService
+    /// <summary>Lets derived read caches notice successful configuration changes.</summary>
+    public interface IConfigVersionSource
     {
-        private const string EnvVarName = "TRUTHGATE_CONFIG_PATH";
+        long Version { get; }
+    }
 
-        private readonly ILogger<ConfigService> _logger;
-        private readonly SemaphoreSlim _mutex = new(1, 1);
-        private readonly JsonSerializerOptions _jsonOptions;
+    /// <summary>
+    /// The persistence boundary commits before returning. A failed write must leave the
+    /// previously committed file intact; cancellation is honored before the rename.
+    /// </summary>
+    public interface IConfigPersistence
+    {
+        Task WriteAsync(string path, ReadOnlyMemory<byte> json, CancellationToken ct);
+    }
 
-        private string _configPath = default!;
-        private Config _config = default!;
-
-        public string ConfigPath
+    public sealed class AtomicConfigPersistence : IConfigPersistence
+    {
+        public async Task WriteAsync(string path, ReadOnlyMemory<byte> json, CancellationToken ct)
         {
-            get
-            {
-                _mutex.Wait();
-                try { return _configPath; }
-                finally { _mutex.Release(); }
-            }
-        }
+            var directory = Path.GetDirectoryName(path)!;
+            Directory.CreateDirectory(directory);
+            var tempPath = Path.Combine(directory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
 
-        public ConfigService(ILogger<ConfigService> logger)
-        {
-            _logger = logger;
-
-            _jsonOptions = new JsonSerializerOptions
-            {
-                WriteIndented = true,
-                DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-                PropertyNamingPolicy = null // keep PascalCase to match your class names
-            };
-        }
-
-        // ---- IHostedService: ensures load happens on app startup ----
-        public async Task StartAsync(CancellationToken cancellationToken)
-        {
-            await _mutex.WaitAsync(cancellationToken);
             try
             {
-                // Keep same env-var call pattern you used
-                var env = Environment.GetEnvironmentVariable(EnvVarName)
-          ?? Environment.GetEnvironmentVariable(EnvVarName, EnvironmentVariableTarget.Process) // explicit
-          ?? Environment.GetEnvironmentVariable(EnvVarName, EnvironmentVariableTarget.User)    // works on Windows
-          ?? Environment.GetEnvironmentVariable(EnvVarName, EnvironmentVariableTarget.Machine);//
-                if (string.IsNullOrWhiteSpace(env))
+                var options = new FileStreamOptions
                 {
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None,
+                    BufferSize = 16 * 1024,
+                    Options = FileOptions.Asynchronous | FileOptions.WriteThrough
+                };
+                if (!OperatingSystem.IsWindows())
+                    options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+                await using (var stream = new FileStream(tempPath, options))
+                {
+                    await stream.WriteAsync(json, ct).ConfigureAwait(false);
+                    await stream.FlushAsync(ct).ConfigureAwait(false);
+                    stream.Flush(flushToDisk: true);
+                }
+
+                ct.ThrowIfCancellationRequested();
+                // Both paths are on the same filesystem. Never delete the last valid
+                // file first, and never report a cancellation after the commit point.
+                File.Move(tempPath, path, overwrite: true);
+            }
+            finally
+            {
+                try { File.Delete(tempPath); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
+
+    public sealed class ConfigService : IConfigService, IConfigVersionSource, IHostedService
+    {
+        private const string EnvVarName = "TRUTHGATE_CONFIG_PATH";
+        private readonly ILogger<ConfigService> _logger;
+        private readonly SemaphoreSlim _mutex = new(1, 1);
+        private readonly IConfigPersistence _persistence;
+        private readonly string? _pathOverride;
+        private readonly JsonSerializerOptions _jsonOptions = new()
+        {
+            WriteIndented = true,
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+            PropertyNamingPolicy = null
+        };
+
+        // JSON bytes are immutable after publication. Get never exposes a reference
+        // retained by the service, and readers do not wait for slow filesystem writes.
+        private sealed record Snapshot(long Version, byte[] Json);
+        private Snapshot? _snapshot;
+        private string? _configPath;
+
+        public string ConfigPath => Volatile.Read(ref _configPath)
+            ?? throw new InvalidOperationException("Configuration has not been loaded.");
+        public long Version => CurrentSnapshot.Version;
+
+        public ConfigService(ILogger<ConfigService> logger)
+            : this(logger, new AtomicConfigPersistence())
+        {
+        }
+
+        public ConfigService(
+            ILogger<ConfigService> logger,
+            IConfigPersistence persistence,
+            string? configPath = null)
+        {
+            _logger = logger;
+            _persistence = persistence;
+            _pathOverride = configPath;
+        }
+
+        private Snapshot CurrentSnapshot => Volatile.Read(ref _snapshot)
+            ?? throw new InvalidOperationException("Configuration has not been loaded.");
+
+        public async Task StartAsync(CancellationToken cancellationToken)
+        {
+            await _mutex.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var path = _pathOverride
+                    ?? Environment.GetEnvironmentVariable(EnvVarName)
+                    ?? Environment.GetEnvironmentVariable(EnvVarName, EnvironmentVariableTarget.User)
+                    ?? Environment.GetEnvironmentVariable(EnvVarName, EnvironmentVariableTarget.Machine);
+
+                if (string.IsNullOrWhiteSpace(path))
                     throw new InvalidOperationException(
                         $"Environment variable '{EnvVarName}' is not set. " +
                         "Set it to the JSON config file path (supports ~ and relative paths).");
-                }
 
-                _configPath = ResolvePath(env);
+                path = ResolvePath(path);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
 
-                // Ensure parent directory exists
-                Directory.CreateDirectory(Path.GetDirectoryName(_configPath)!);
-
-                if (File.Exists(_configPath))
+                Config config;
+                if (File.Exists(path))
                 {
-                    var json = await File.ReadAllTextAsync(_configPath, cancellationToken);
-                    _config = JsonSerializer.Deserialize<Config>(json, _jsonOptions) ?? new Config();
+                    var json = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+                    config = JsonSerializer.Deserialize<Config>(json, _jsonOptions) ?? new Config();
                 }
                 else
                 {
-                    _logger.LogInformation("Config file not found at '{Path}'. Starting with a new config in memory.", _configPath);
-                    _config = new Config();
-                    // Don’t write yet—let caller decide when to persist first time.
+                    _logger.LogInformation("Config file not found at '{Path}'. Starting with a new config in memory.", path);
+                    config = new Config();
                 }
 
-                // Force materialization of default admin, in case file is empty/missing admin
-                _ = _config.Users;
+                _ = config.Users;
+                var snapshot = new Snapshot((_snapshot?.Version ?? 0) + 1, Serialize(config));
+                Volatile.Write(ref _configPath, path);
+                Volatile.Write(ref _snapshot, snapshot);
             }
-            finally
-            {
-                _mutex.Release();
-            }
+            finally { _mutex.Release(); }
         }
 
-        public Task StopAsync(CancellationToken cancellationToken)
-        {
-            // Nothing special; config is saved explicitly by callers.
-            return Task.CompletedTask;
-        }
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
-        // ---- Public API ----
-
-        public Config Get()
-        {
-            _mutex.Wait();
-            try
-            {
-                // Return a deep copy so external code can’t mutate in-memory state without Save/Update
-                var json = JsonSerializer.Serialize(_config, _jsonOptions);
-                return JsonSerializer.Deserialize<Config>(json, _jsonOptions)!;
-            }
-            finally
-            {
-                _mutex.Release();
-            }
-        }
+        public Config Get() => Deserialize(CurrentSnapshot.Json);
 
         public async Task SaveAsync(Config newConfig, CancellationToken ct = default)
         {
-            if (newConfig is null) throw new ArgumentNullException(nameof(newConfig));
-
-            await _mutex.WaitAsync(ct);
+            ArgumentNullException.ThrowIfNull(newConfig);
+            await _mutex.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                // normalize via Users getter (ensures admin, trims, etc.)
-                _ = newConfig.Users;
-
-                // Replace in-memory
-                _config = newConfig;
-
-                await AtomicWriteAsync(_configPath, _config, _jsonOptions, ct).ConfigureAwait(false);
+                // Serialization detaches all caller-owned lists and objects before
+                // either the disk file or the active snapshot can change.
+                var next = new Snapshot(CurrentSnapshot.Version + 1, Serialize(newConfig));
+                await _persistence.WriteAsync(ConfigPath, next.Json, ct).ConfigureAwait(false);
+                Volatile.Write(ref _snapshot, next);
             }
-            finally
-            {
-                _mutex.Release();
-            }
+            finally { _mutex.Release(); }
         }
 
         public async Task UpdateAsync(Action<Config> mutator, CancellationToken ct = default)
         {
-            if (mutator is null) throw new ArgumentNullException(nameof(mutator));
-
-            await _mutex.WaitAsync(ct);
+            ArgumentNullException.ThrowIfNull(mutator);
+            await _mutex.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                // Work on a copy, then swap in if successful
-                var json = JsonSerializer.Serialize(_config, _jsonOptions);
-                var working = JsonSerializer.Deserialize<Config>(json, _jsonOptions)!;
-
+                var current = CurrentSnapshot;
+                var working = Deserialize(current.Json);
                 mutator(working);
-
-                // normalize & ensure admin
-                _ = working.Users;
-
-                _config = working;
-                await AtomicWriteAsync(_configPath, _config, _jsonOptions, ct).ConfigureAwait(false);
+                var next = new Snapshot(current.Version + 1, Serialize(working));
+                await _persistence.WriteAsync(ConfigPath, next.Json, ct).ConfigureAwait(false);
+                Volatile.Write(ref _snapshot, next);
             }
-            finally
-            {
-                _mutex.Release();
-            }
+            finally { _mutex.Release(); }
         }
 
-        // ---- Helpers ----
+        private byte[] Serialize(Config config)
+        {
+            _ = config.Users;
+            return JsonSerializer.SerializeToUtf8Bytes(config, _jsonOptions);
+        }
+
+        private Config Deserialize(byte[] json)
+            => JsonSerializer.Deserialize<Config>(json, _jsonOptions)!;
 
         private static string ResolvePath(string raw)
         {
-            var val = raw.Trim();
-
-            // Expand ~
-            if (val.StartsWith("~"))
+            var value = raw.Trim();
+            if (value.StartsWith('~'))
             {
-                var home =
-                    Environment.GetEnvironmentVariable("HOME") // Linux/macOS
-                    ?? Environment.GetEnvironmentVariable("USERPROFILE") // Windows
+                var userDirectory = Environment.GetEnvironmentVariable("HOME")
+                    ?? Environment.GetEnvironmentVariable("USERPROFILE")
                     ?? throw new InvalidOperationException("Cannot resolve '~' because HOME/USERPROFILE is not set.");
-
-                val = Path.Combine(home, val.Substring(1).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                value = Path.Combine(userDirectory,
+                    value[1..].TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
             }
-
-            // If not rooted, make it absolute relative to current working directory
-            if (!Path.IsPathRooted(val))
-            {
-                val = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), val));
-            }
-
-            return val;
-        }
-
-        private static async Task AtomicWriteAsync(string path, Config cfg, JsonSerializerOptions options, CancellationToken ct)
-        {
-            var dir = Path.GetDirectoryName(path)!;
-            Directory.CreateDirectory(dir);
-
-            var tempPath = Path.Combine(dir, $".{Path.GetFileName(path)}.tmp");
-
-            await using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                await JsonSerializer.SerializeAsync(fs, cfg, options, ct).ConfigureAwait(false);
-                await fs.FlushAsync(ct).ConfigureAwait(false);
-            }
-
-            // Replace original atomically if possible
-            if (File.Exists(path))
-            {
-                // On Windows, File.Replace gives best atomic semantics; fallback to Move on others
-                try
-                {
-                    var backup = Path.Combine(dir, $".{Path.GetFileName(path)}.bak");
-                    File.Replace(tempPath, path, backup, ignoreMetadataErrors: true);
-                    TryDeleteQuiet(backup);
-                }
-                catch
-                {
-                    // Fallback: delete + move
-                    File.Delete(path);
-                    File.Move(tempPath, path);
-                }
-            }
-            else
-            {
-                File.Move(tempPath, path);
-            }
-        }
-
-        private static void TryDeleteQuiet(string p)
-        {
-            try { if (File.Exists(p)) File.Delete(p); } catch { /* ignore */ }
+            return Path.GetFullPath(value);
         }
     }
-
 }

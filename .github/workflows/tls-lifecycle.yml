@@ -1,15 +1,22 @@
-name: TLS lifecycle tests
+name: Application regression tests
 
 on:
   pull_request:
     paths:
       - "TruthGate-Web/**"
+      - "Test.TruthGate/**"
+      - "Publish.CLI/**"
+      - "TruthGate-IPFS.sln"
+      - "docker/**"
       - ".github/workflows/tls-lifecycle.yml"
   push:
-    branches:
-      - master
+    branches: [master]
     paths:
       - "TruthGate-Web/**"
+      - "Test.TruthGate/**"
+      - "Publish.CLI/**"
+      - "TruthGate-IPFS.sln"
+      - "docker/**"
       - ".github/workflows/tls-lifecycle.yml"
   workflow_call:
 
@@ -19,28 +26,19 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
-
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Restore solution
         run: dotnet restore TruthGate-IPFS.sln
-
-      # This test project is intentionally outside TruthGate-IPFS.sln, so restore it explicitly.
-      - name: Restore TLS tests
-        run: dotnet restore TruthGate-Web/TruthGate-Web.Tests/TruthGate-Web.Tests.csproj
-
       - name: Build solution
         run: dotnet build TruthGate-IPFS.sln --no-restore --configuration Release
-
-      - name: Test TLS lifecycle
-        run: >-
-          dotnet test
-          TruthGate-Web/TruthGate-Web.Tests/TruthGate-Web.Tests.csproj
-          --no-restore
-          --configuration Release
-          --logger "console;verbosity=normal"
+      - name: Test application regressions
+        run: dotnet test TruthGate-IPFS.sln --no-build --configuration Release --logger "console;verbosity=normal"
+      - name: Check persisted Kubo boolean settings
+        run: bash docker/tests/kubo-settings.sh

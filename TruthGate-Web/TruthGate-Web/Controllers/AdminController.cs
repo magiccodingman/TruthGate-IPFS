@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc;
 using System.Text.Json;
 using System.Text;
 using TruthGate_Web.Endpoints;
@@ -40,7 +40,37 @@ namespace TruthGate_Web.Controllers
     {
         private readonly ITruthGatePublishService _svc;
 
-        public AdminController(ITruthGatePublishService svc) => _svc = svc;
+        private readonly IPublishQueue _queue;
+
+        public AdminController(ITruthGatePublishService svc, IPublishQueue queue)
+        {
+            _svc = svc;
+            _queue = queue;
+        }
+
+        [HttpGet("{domain}/publish/{jobId}")]
+        public async Task<IActionResult> PublishStatus(string domain, string jobId, CancellationToken ct)
+        {
+            var status = await _queue.GetStatusAsync(jobId, ct);
+            return status is null || !string.Equals(status.Domain, domain, StringComparison.OrdinalIgnoreCase)
+                ? NotFound() : Ok(status);
+        }
+
+        [HttpGet("{domain}/publications")]
+        public async Task<IActionResult> Publications(string domain, CancellationToken ct)
+            => Ok(await _queue.GetRecentAsync(domain, ct));
+
+        [HttpPost("{domain}/publish/{jobId}/retry")]
+        public async Task<IActionResult> RetryPublish(string domain, string jobId, CancellationToken ct)
+        {
+            var status = await _queue.GetStatusAsync(jobId, ct);
+            if (status is null || !string.Equals(status.Domain, domain, StringComparison.OrdinalIgnoreCase)) return NotFound();
+            try { return Accepted(StatusUrl(domain, jobId), await _queue.RetryAsync(jobId, ct)); }
+            catch (InvalidOperationException ex) { return Conflict(new { error = ex.Message }); }
+        }
+
+        private static string StatusUrl(string domain, string jobId) =>
+            $"/api/truthgate/v1/admin/{Uri.EscapeDataString(domain)}/publish/{Uri.EscapeDataString(jobId)}";
 
         [HttpPost("{domain}/publish")]
         [DisableRequestSizeLimit]
@@ -71,7 +101,8 @@ namespace TruthGate_Web.Controllers
                     reader: reader,
                     ct: ct);
 
-                return Accepted(new { jobId, staged = true, files = count });
+                var statusUrl = StatusUrl(domain, jobId);
+                return Accepted(statusUrl, new { jobId, staged = true, files = count, statusUrl });
             }
             catch (InvalidOperationException ex)
             {

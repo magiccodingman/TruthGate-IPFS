@@ -1,338 +1,119 @@
-﻿using Microsoft.AspNetCore.Authentication.Cookies;
-using Microsoft.AspNetCore.Authentication;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Options;
-using System.Net;
-using TruthGate_Web.Models;
+using TruthGate_Web.Security;
 using TruthGate_Web.Utils;
-using Microsoft.AspNetCore.Identity;
-using TruthGate_Web.Services;
-using System.IO;
-using TruthGate_Web.Middleware;
 
-namespace TruthGate_Web.Endpoints
+namespace TruthGate_Web.Endpoints;
+
+public static class IpfsEndpoints
 {
-    public static class IpfsEndpoints
+    private static readonly string[] ReadMethods = ["GET", "HEAD"];
+
+    public static IEndpointRouteBuilder MapTruthGateIpfsEndpoints(this IEndpointRouteBuilder app)
     {
-        public static IEndpointRouteBuilder MapTruthGateIpfsEndpoints(this IEndpointRouteBuilder app)
+        app.MapMethods("/webui", ReadMethods, async (HttpContext context, IHttpClientFactory clients) =>
         {
-            // --- /webui (exact, no rest) ---
-            app.Map("/webui", async (
-    HttpContext context,
-    IHttpClientFactory clientFactory,
-    IOptions<PortOptions> ports) =>
+            if (!ManagementBoundary.IsManagementHost(context))
             {
-                var env = context.RequestServices.GetRequiredService<IWebHostEnvironment>();
-                var mfsPath = DomainHelpers.GetMappedDomain(context);
-                if (!string.IsNullOrWhiteSpace(mfsPath))
-                    return; // handled by mapped domain logic elsewhere
-
-                // Require authentication
-                bool isAuthed = context.User?.Identity?.IsAuthenticated ?? false;
-
-                if (!isAuthed)
-                {
-                    if (string.IsNullOrWhiteSpace(mfsPath))
-                    {
-                        if (RequestHelpers.IsHtmlRequest(context.Request))
-                        {
-                            var dest = context.Request.Path + context.Request.QueryString;
-                            context.Response.Redirect($"/login?returnUrl={Uri.EscapeDataString(dest)}");
-                        }
-                        else
-                        {
-                            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                        }
-                        return;
-                    }
-
-                    var cidv = await IpfsGateway.ResolveMfsFolderToCidAsync(mfsPath!, clientFactory);
-                    if (string.IsNullOrWhiteSpace(cidv) || !await IpfsGateway.IsCidLocalAsync(cidv!, clientFactory))
-                    {
-                        context.Response.StatusCode = StatusCodes.Status404NotFound;
-                        await context.Response.WriteAsync("Site not available locally.");
-                        return;
-                    }
-                }
-
-                var nodeWebUi = $"http://127.0.0.1:5001/webui";   // ports.Value.Http == 5001 in your setup
-                var cid = await IpfsIntrospection.TryGetWebUiCidAsync(nodeWebUi, clientFactory, context.RequestAborted);
-
-                if (!string.IsNullOrWhiteSpace(cid))
-                {
-                    // 2) Redirect user to your own /ipfs/<cid> path
-                    context.Response.Redirect($"/ipfs/{cid}");
-                    return;
-                }
-
-                // 3) Fallback: if we couldn't find a CID, proxy the WebUI page through
-                //    (use your improved Proxy that strips conditional headers / rewrites Location)
-                await IpfsGateway.Proxy(context, nodeWebUi, clientFactory);
-            });
-
-
-            // Optional: CORS preflight for /webui
-            app.MapMethods("/webui", new[] { "OPTIONS" }, async context =>
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
+            var cid = await WebUiCidAsync(context, clients);
+            context.Response.Headers.CacheControl = "private, no-store";
+            if (cid is null)
             {
-                context.Response.StatusCode = 204;
-                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
-                context.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS";
-                context.Response.Headers["Access-Control-Allow-Headers"] = "*";
-                await context.Response.CompleteAsync();
-            });
+                context.Response.StatusCode = StatusCodes.Status502BadGateway;
+                await context.Response.WriteAsync("The local Kubo Web UI could not be identified.", context.RequestAborted);
+                return;
+            }
+            context.Response.Redirect($"/ipfs/{cid}/");
+        }).RequireAuthorization().WithMetadata(new ManagementEndpointAttribute());
 
+        app.MapMethods("/ipfs/{**rest}", ReadMethods,
+            (HttpContext context, string? rest, IHttpClientFactory clients) =>
+                ServeAsync(context, "ipfs", rest, clients)).RequireAuthorization();
+        app.MapMethods("/ipns/{**rest}", ReadMethods,
+            (HttpContext context, string? rest, IHttpClientFactory clients) =>
+                ServeAsync(context, "ipns", rest, clients)).RequireAuthorization();
 
-
-            app.Map("/{**path}", async (
-    HttpContext context,
-    string? path,
-    IHttpClientFactory clientFactory) =>
+        // Older generated HTML uses query markers. Authorization belongs to the endpoint,
+        // so reserved-looking paths cannot turn this into an anonymous content proxy.
+        app.MapMethods("/{**path}", ReadMethods, async (HttpContext context, string? path, IHttpClientFactory clients) =>
+        {
+            var cid = context.Request.Query["tgcid"];
+            var ipns = context.Request.Query["tgipns"];
+            if (cid.Count == 0 && ipns.Count == 0)
             {
-               
-                // Only handle our special query marker
-                if (!context.Request.Query.ContainsKey("tgcid"))
-                    return; // let the rest of the pipeline handle it
-
-                var cid = context.Request.Query["tgcid"].ToString();
-                if (string.IsNullOrWhiteSpace(cid))
-                {
-                    context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                    await context.Response.WriteAsync("Missing tgcid");
-                    return;
-                }
-
-                // Normalize requested path (strip leading '/')
-                var cleanPath = (path ?? "").TrimStart('/');
-
-                // Safety: block path traversal
-                if (cleanPath.Contains(".."))
-                {
-                    context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                    await context.Response.WriteAsync("Invalid path");
-                    return;
-                }
-
-                // Build the internal /ipfs/<cid>/<path> target
-                var normalizedRest = string.IsNullOrEmpty(cleanPath) ? cid : $"{cid}/{cleanPath}";
-                var targetUri = RequestHelpers.CombineTargetHttp("ipfs", normalizedRest, context, 9010);
-
-                // Proxy straight through (no HTML rewriting here)
-                await IpfsGateway.Proxy(context, targetUri, clientFactory, rewriteIndexForCid: false);
-            });
-
-
-
-            // --- /ipfs/{**rest} (requires rest) ---
-            app.Map("/ipfs/{**rest}", async (
-                HttpContext context, string rest,
-                IHttpClientFactory clientFactory,
-                IOptions<PortOptions> ports) =>
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
+            if ((cid.Count > 0 && ipns.Count > 0) || cid.Count > 1 || ipns.Count > 1)
             {
-                var env = context.RequestServices.GetRequiredService<IWebHostEnvironment>();
+                context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                return;
+            }
+            var ns = cid.Count > 0 ? "ipfs" : "ipns";
+            var identifier = cid.Count > 0 ? cid.ToString() : ipns.ToString();
+            await ServeAsync(context, ns, identifier + "/" + (path ?? ""), clients);
+        }).RequireAuthorization();
+        return app;
+    }
 
-                var mfsPath = DomainHelpers.GetMappedDomain(context);
-                if (!string.IsNullOrWhiteSpace(mfsPath))
-                    return;
-
-                if (TruthGate_Web.Utils.DomainHelpers.IsMappedDomain(context))
-                {
-                    context.Response.StatusCode = StatusCodes.Status404NotFound;
-                    await context.Response.WriteAsync("Not found.");
-                    return;
-                }
-
-
-                bool isAuthed = context.User?.Identity?.IsAuthenticated ?? false;
-                
-                if (!isAuthed)
-                {
-                    if (string.IsNullOrWhiteSpace(mfsPath))
-                    {
-                        if (RequestHelpers.IsHtmlRequest(context.Request))
-                        {
-                            var dest = context.Request.Path + context.Request.QueryString;
-                            context.Response.Redirect($"/login?returnUrl={Uri.EscapeDataString(dest)}");
-                        }
-                        else
-                        {
-                            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                        }
-                        return;
-                    }
-
-                    var cid = await IpfsGateway.ResolveMfsFolderToCidAsync(mfsPath!, clientFactory);
-                    if (string.IsNullOrWhiteSpace(cid) || !await IpfsGateway.IsCidLocalAsync(cid!, clientFactory))
-                    {
-                        context.Response.StatusCode = StatusCodes.Status404NotFound;
-                        await context.Response.WriteAsync("Site not available locally.");
-                        return;
-                    }
-
-                    var mappedCid = cid!;
-                    var firstSeg = rest.Split('/', 2)[0];
-
-                    if (!string.Equals(firstSeg, mappedCid, StringComparison.Ordinal))
-                    {
-                        if (RequestHelpers.IsHtmlRequest(context.Request))
-                        {
-                            context.Response.StatusCode = StatusCodes.Status404NotFound;
-                            await context.Response.WriteAsync("Not found.");
-                        }
-                        else
-                        {
-                            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-                        }
-                        return;
-                    }
-
-                    var targetUriAuthedless = RequestHelpers.CombineTargetHttp("ipfs", rest, context, 9010);
-                    await IpfsGateway.Proxy(context, targetUriAuthedless, clientFactory);
-                    return;
-                }
-
-                // Authenticated: normalize missing CID via Referer if needed
-                var fallbackCid = RequestHelpers.ExtractCidFromReferer(context.Request);
-                var normalizedRest = RequestHelpers.EnsureCidPrefix(rest, fallbackCid);
-
-                var targetUriAuthed = RequestHelpers.CombineTargetHttp("ipfs", normalizedRest, context, 9010);
-                var rewrite = ShouldRewriteIndex(context, normalizedRest);
-                var ipfsPrefix = ExtractIpfsPrefix(normalizedRest);
-
-                await IpfsGateway.Proxy(context, targetUriAuthed, clientFactory, rewriteIndexForCid: rewrite, basePrefix: ipfsPrefix);
-            });
-
-            // Preflight for /ipfs/*
-            app.MapMethods("/ipfs/{**rest}", new[] { "OPTIONS" }, async context =>
-            {
-                context.Response.StatusCode = 204;
-                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
-                context.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS";
-                context.Response.Headers["Access-Control-Allow-Headers"] = "*";
-                await context.Response.CompleteAsync();
-            });
-
-
-            // --- /ipns/{**rest} (requires rest) ---
-            app.Map("/ipns/{**rest}", async (
-                HttpContext context, string rest,
-                IHttpClientFactory clientFactory,
-                IApiKeyProvider keys,
-                IOptions <PortOptions> ports) =>
-            {
-                var env = context.RequestServices.GetRequiredService<IWebHostEnvironment>();
-
-                // Domain mapping logic identical to /ipfs
-                var mfsPath = DomainHelpers.GetMappedDomain(context);
-                if (!string.IsNullOrWhiteSpace(mfsPath))
-                    return;
-
-                if (TruthGate_Web.Utils.DomainHelpers.IsMappedDomain(context))
-                {
-                    context.Response.StatusCode = StatusCodes.Status404NotFound;
-                    await context.Response.WriteAsync("Not found.");
-                    return;
-                }
-
-                bool isAuthed = context.User?.Identity?.IsAuthenticated ?? false;
-
-                if (!isAuthed)
-                {
-                    // No mapped domain: gate access just like /ipfs
-                    if (string.IsNullOrWhiteSpace(mfsPath))
-                    {
-                        if (RequestHelpers.IsHtmlRequest(context.Request))
-                        {
-                            var dest = context.Request.Path + context.Request.QueryString;
-                            context.Response.Redirect($"/login?returnUrl={Uri.EscapeDataString(dest)}");
-                        }
-                        else
-                        {
-                            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                        }
-                        return;
-                    }
-
-                    // Mapped domain: must be locally available AND the requested IPNS name must resolve to the same CID
-                    var mappedCid = await IpfsGateway.ResolveMfsFolderToCidAsync(mfsPath!, clientFactory);
-                    if (string.IsNullOrWhiteSpace(mappedCid) || !await IpfsGateway.IsCidLocalAsync(mappedCid!, clientFactory))
-                    {
-                        context.Response.StatusCode = StatusCodes.Status404NotFound;
-                        await context.Response.WriteAsync("Site not available locally.");
-                        return;
-                    }
-
-                    // Ensure first path segment (IPNS name) resolves to that same CID
-                    var firstSeg = rest.Split('/', 2)[0];
-                    var resolvedFromIpns = await IpfsGateway.ResolveIpnsToCidAsync(firstSeg, clientFactory, keys);
-
-                    if (!string.Equals(resolvedFromIpns, mappedCid, StringComparison.Ordinal))
-                    {
-                        if (RequestHelpers.IsHtmlRequest(context.Request))
-                        {
-                            context.Response.StatusCode = StatusCodes.Status404NotFound;
-                            await context.Response.WriteAsync("Not found.");
-                        }
-                        else
-                        {
-                            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-                        }
-                        return;
-                    }
-
-                    var targetUriAuthedless = RequestHelpers.CombineTargetHttp("ipns", rest, context, 9010);
-                    await IpfsGateway.Proxy(context, targetUriAuthedless, clientFactory);
-                    return;
-                }
-
-                // Authenticated: normalize missing IPNS name via Referer if needed (parallels CID normalization)
-                var fallbackIpns = RequestHelpers.ExtractIpnsFromReferer(context.Request);
-                var normalizedRest = RequestHelpers.EnsureIpnsPrefix(rest, fallbackIpns);
-
-                var targetUriAuthed = RequestHelpers.CombineTargetHttp("ipns", normalizedRest, context, 9010);
-
-                var rewrite = ShouldRewriteIndex(context, normalizedRest);
-                var ipnsPrefix = ExtractIpnsPrefix(normalizedRest);
-
-                await IpfsGateway.Proxy(context, targetUriAuthed, clientFactory, rewriteIndexForCid: rewrite, basePrefix: ipnsPrefix);
-
-            }); 
-
-            // Preflight for /ipns/*
-            app.MapMethods("/ipns/{**rest}", new[] { "OPTIONS" }, async context =>
-            {
-                context.Response.StatusCode = 204;
-                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
-                context.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS";
-                context.Response.Headers["Access-Control-Allow-Headers"] = "*";
-                await context.Response.CompleteAsync();
-            });
-
-
-            return app;
+    internal static async Task ServeAsync(HttpContext context, string ns, string? rest, IHttpClientFactory clients)
+    {
+        if (!ManagementBoundary.IsManagementHost(context))
+        {
+            context.Response.StatusCode = StatusCodes.Status404NotFound;
+            return;
+        }
+        var parts = (rest ?? "").TrimStart('/').Split('/', 2);
+        var identifier = parts[0];
+        var path = parts.Length > 1 ? parts[1] : "";
+        if (!(ns == "ipfs" ? ContentIdentifier.IsCid(identifier) : ContentIdentifier.IsIpnsName(identifier)) ||
+            !ContentIdentifier.IsSafePath(path))
+        {
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            await context.Response.WriteAsync("Invalid content identifier or path.", context.RequestAborted);
+            return;
         }
 
-        // Helpers
-        static bool ShouldRewriteIndex(HttpContext ctx, string rest)
+        // The local node's Web UI is the trusted application on the management origin.
+        // Arbitrary IPFS/IPNS HTML executes on a separate origin, even for signed-in users.
+        if (ns == "ipfs" && string.Equals(identifier, await WebUiCidAsync(context, clients), StringComparison.Ordinal))
         {
-            if (!RequestHelpers.IsHtmlRequest(ctx.Request)) return false;
-            // Rewrite for index-like requests
-            if (string.IsNullOrWhiteSpace(rest)) return true;
-            if (rest.EndsWith("/", StringComparison.Ordinal)) return true;
-            if (rest.EndsWith("index.html", StringComparison.OrdinalIgnoreCase)) return true;
-            return false;
+            var target = RequestHelpers.CombineTargetHttp(ns, identifier + "/" + path, context, 9010);
+            var rewriteHtml = path.Length == 0 || path.EndsWith('/') ||
+                path.EndsWith(".html", StringComparison.OrdinalIgnoreCase) || RequestHelpers.IsHtmlRequest(context.Request);
+            await IpfsGateway.Proxy(context, target, clients, rewriteIndexForCid: rewriteHtml,
+                basePrefix: $"/ipfs/{identifier}/", isStaticUrl: false, trustedWebUi: true);
+            return;
         }
 
-        static string? ExtractIpfsPrefix(string normalizedRest)
+        context.Response.Headers.CacheControl = "private, no-store";
+        context.Response.Headers["Referrer-Policy"] = "no-referrer";
+        var options = context.RequestServices.GetRequiredService<IOptions<GatewaySecurityOptions>>().Value;
+        if (!options.TryGetContentOrigin(out var origin) ||
+            string.Equals(origin!.IdnHost.TrimEnd('.'), context.Request.Host.Host.TrimEnd('.'), StringComparison.OrdinalIgnoreCase))
         {
-            // normalizedRest expected like: "{cid}/..." or "{cid}" or empty (handled earlier)
-            var seg = normalizedRest.Split('/', 2)[0];
-            return string.IsNullOrWhiteSpace(seg) ? null : $"/ipfs/{seg}/";
+            context.Response.StatusCode = StatusCodes.Status409Conflict;
+            await context.Response.WriteAsync(
+                "Raw content browsing requires Gateway:ContentGatewayOrigin, an HTTPS gateway on a separate host. " +
+                "Published sites remain available on their mapped domains.", context.RequestAborted);
+            return;
         }
+        var escapedPath = string.Join('/', path.Split('/').Select(Uri.EscapeDataString));
+        var targetUrl = origin.GetLeftPart(UriPartial.Authority) + $"/{ns}/{Uri.EscapeDataString(identifier)}/{escapedPath}" +
+            RequestHelpers.ContentQuery(context.Request);
+        context.Response.Redirect(targetUrl);
+    }
 
-        static string? ExtractIpnsPrefix(string normalizedRest)
-        {
-            var seg = normalizedRest.Split('/', 2)[0];
-            return string.IsNullOrWhiteSpace(seg) ? null : $"/ipns/{seg}/";
-        }
-
+    private static async Task<string?> WebUiCidAsync(HttpContext context, IHttpClientFactory clients)
+    {
+        var cache = context.RequestServices.GetRequiredService<IMemoryCache>();
+        const string key = "TruthGate:trusted-webui-cid";
+        if (cache.TryGetValue<string>(key, out var cid)) return cid;
+        cid = await IpfsIntrospection.TryGetWebUiCidAsync("http://127.0.0.1:5001/webui", clients, context.RequestAborted);
+        if (cid is not null) cache.Set(key, cid, TimeSpan.FromMinutes(5));
+        return cid;
     }
 }

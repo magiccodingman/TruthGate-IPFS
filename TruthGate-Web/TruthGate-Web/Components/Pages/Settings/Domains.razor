@@ -14,6 +14,8 @@
 @inject IHttpClientFactory HttpFactory
 @inject IApiKeyProvider Keys
 @inject ITruthGatePublishService PublishService
+@inject IPublishQueue PublicationQueue
+@inject IConfiguration Configuration
 
 <MudContainer Class="py-3" MaxWidth="MudBlazor.MaxWidth.Medium">
     <div class="flex items-center justify-between mb-4">
@@ -336,12 +338,21 @@
             return;
         }
 
+        using var publicationGuard = await PublishDomainLocks.AcquireAsync(domain.Domain);
+        if (await HasPendingPublicationAsync(domain.Domain)) return;
+
         await ConfigSvc.UpdateAsync(cfg =>
         {
             var list = cfg.Domains ??= new List<EdgeDomain>();
             var target = list.FirstOrDefault(d => string.Equals(d.Domain, domain.Domain, StringComparison.OrdinalIgnoreCase));
             if (target is not null)
             {
+                // Older configurations may not have persisted a leaf yet. Preserve its current location on rename.
+                if (string.IsNullOrWhiteSpace(target.SiteFolderLeaf))
+                    target.SiteFolderLeaf = IpfsGateway.ToSafeLeaf(target.Domain)
+                        ?? throw new InvalidOperationException("Invalid site folder name.");
+                if (string.IsNullOrWhiteSpace(target.TgpFolderLeaf))
+                    target.TgpFolderLeaf = $"tgp-{target.SiteFolderLeaf.Replace('.', '-')}";
                 target.Domain = normalized;
                 target.UseSSL = r.UseSSL ? "true" : "false";
                 target.RedirectUrl = r.RedirectUrl?.Trim();
@@ -365,6 +376,8 @@
 
         try
         {
+            using var publicationGuard = await PublishDomainLocks.AcquireAsync(domain.Domain);
+            if (await HasPendingPublicationAsync(domain.Domain)) return;
             // 0) Load current config entry to discover leafs/keys
             var cfg = ConfigSvc.Get();
             var ed = (cfg.Domains ?? new()).FirstOrDefault(d =>
@@ -386,7 +399,7 @@
                 ? $"tgp-{siteLeaf.Replace('.', '-')}"
                 : ed.TgpFolderLeaf;
 
-            var sitePath = IpfsGateway.NormalizeMfs($"/production/sites/{siteLeaf}");
+            var sitePath = DomainHelpers.GetSiteMfsPath(ed, Configuration);
             var tgpPath = IpfsGateway.NormalizeMfs($"/production/pinned/{tgpLeaf}");
 
             // 2) Resolve current CIDs (best-effort)
@@ -427,6 +440,17 @@
         {
             Snackbar.Add($"Delete failed: {ex.Message}", Severity.Error);
         }
+    }
+
+    private async Task<bool> HasPendingPublicationAsync(string domain)
+    {
+        if ((await PublicationQueue.GetRecentAsync(domain)).Any(job =>
+            job.State is PublishJobState.Queued or PublishJobState.Running or PublishJobState.RecoveryRequired))
+        {
+            Snackbar.Add("Finish or recover pending publications before editing or deleting this domain.", Severity.Warning);
+            return true;
+        }
+        return false;
     }
 
 

@@ -1,4 +1,5 @@
-﻿@using System.IO
+@using TruthGate_Web.Models
+@using System.IO
 @using System.Net.Http.Headers
 @using FluentValidation
 @using Microsoft.AspNetCore.Components.Forms
@@ -10,6 +11,8 @@
 @inject NavigationManager Nav
 @inject ITruthGatePublishService PublishService
 @inject IJSRuntime JS
+@inject IPublishQueue PublishQueue
+@implements IAsyncDisposable
 
 
 <style>
@@ -111,6 +114,23 @@
                     }
                 </MudItem>
 
+                @if (_publication is not null)
+                {
+                    <MudPaper Outlined="true" Class="pa-3 mt-3">
+                        <MudText Typo="Typo.subtitle2">Publication: @_publication.State</MudText>
+                        <MudText Typo="Typo.caption">Job @_publication.JobId</MudText>
+                        @if (!string.IsNullOrWhiteSpace(_publication.ResultCid))
+                        {
+                            <MudText Typo="Typo.body2">Published CID: @_publication.ResultCid</MudText>
+                        }
+                        @if (!string.IsNullOrWhiteSpace(_publication.Error))
+                        {
+                            <MudText Color="Color.Error">@_publication.Error</MudText>
+                        }
+                        <MudButton OnClick="RefreshPublicationAsync" Disabled="@_busy">Refresh publication status</MudButton>
+                    </MudPaper>
+                }
+
                 @if (!string.IsNullOrWhiteSpace(_error))
                 {
                     <MudItem><MudText Color="Color.Error" Typo="Typo.body2">@_error</MudText></MudItem>
@@ -135,6 +155,9 @@
     private bool _isTouched;
     private string? _error;
     private bool _busy;
+    private bool _disposed;
+    private PublishJobStatus? _publication;
+    private readonly CancellationTokenSource _lifetime = new();
     private string? _busyMsg;
 
     private const string BaseDropClass = "drop-target relative rounded-lg border-2 border-dashed pa-4 mt-4 mud-width-full mud-height-full";
@@ -171,6 +194,7 @@
             await JS.InvokeVoidAsync("TruthGateUpload.init", _dropEl, _selfRef, _inputEl);
 
             // Mark the form as untouched until user interacts
+            _publication = (await PublishQueue.GetRecentAsync(Domain, _lifetime.Token)).FirstOrDefault();
             _isTouched = false;
             StateHasChanged();
         }
@@ -237,7 +261,7 @@
         foreach (var f in files)
         {
             // Skip anything that can't be streamed safely
-            if (f.Size <= 0) continue;
+            if (f.Size < 0) continue;
             if (f.StreamRef is null) continue;
 
             var rel = NormalizeRelPathLoose(f.RelPath) ?? NormalizeRelPathLoose(f.Name) ?? f.Name;
@@ -272,7 +296,7 @@
 
         foreach (var f in files)
         {
-            if (f.Size <= 0)
+            if (f.Size < 0)
                 continue;
 
             if (f.StreamRef is null)
@@ -410,29 +434,36 @@
 
         try
         {
-            // Skip any zero-size stragglers to avoid totalLength=0 issues
+            // Empty assets are part of the site and must be preserved.
             var tuples = _selected
-                .Where(s => s.File is not null && s.File.Size > 0)
+                .Where(s => s.File is not null && s.File.Size >= 0)
                 .Select(s => (s.File, s.RelPath));
 
             var (jobId, count) = await PublishService.PublishFromBrowserFilesAsync(
                 Domain,
                 tuples,
-                CancellationToken.None);
+                _lifetime.Token);
 
-            Snackbar.Add($"Upload queued (staging complete). Files: {count}. Job: {jobId}", MudBlazor.Severity.Success);
-            MudDialog.Close();
+            _publication = await PublishQueue.GetStatusAsync(jobId, _lifetime.Token);
+            Snackbar.Add($"Upload staged: {count} files. Publication queued; use Refresh publication status to check completion.", MudBlazor.Severity.Info);
         }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
         catch (Exception ex)
         {
             Snackbar.Add($"Upload error: {ex.Message}", MudBlazor.Severity.Error);
         }
         finally
         {
-            _busy = false; _busyMsg = null; StateHasChanged();
+            _busy = false; _busyMsg = null; if (!_disposed) StateHasChanged();
         }
     }
 
+
+    private async Task RefreshPublicationAsync()
+    {
+        if (_publication is not null)
+            _publication = await PublishQueue.GetStatusAsync(_publication.JobId, _lifetime.Token);
+    }
 
     private static string CommonFirstFolderPrefix(IEnumerable<string> rels)
     {
@@ -469,7 +500,11 @@
 
     public async ValueTask DisposeAsync()
     {
+        _disposed = true;
+        await _lifetime.CancelAsync();
+        _lifetime.Dispose();
         _selfRef?.Dispose();
-        await JS.InvokeVoidAsync("TruthGateUpload.dispose", _dropEl);
+        try { await JS.InvokeVoidAsync("TruthGateUpload.dispose", _dropEl); }
+        catch (JSDisconnectedException) { }
     }
 }

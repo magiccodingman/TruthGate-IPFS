@@ -3,6 +3,9 @@ using Microsoft.AspNetCore.ResponseCompression;
 using System.IO.Compression;
 using TruthGate_Web.Models;
 using TruthGate_Web.Services;
+using TruthGate_Web.Security;
+using Microsoft.AspNetCore.Components.Authorization;
+using System.Net;
 
 namespace TruthGate_Web.Extensions
 {
@@ -13,7 +16,28 @@ namespace TruthGate_Web.Extensions
             IConfiguration config)
         {
             services.AddHttpClient();
+            services.AddHttpClient("TruthGate.Kubo", client => client.Timeout = TimeSpan.FromHours(2))
+                .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false });
+            services.AddHttpClient("TruthGate.Gateway", client => client.Timeout = TimeSpan.FromHours(2))
+                .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+                {
+                    AllowAutoRedirect = false,
+                    AutomaticDecompression = DecompressionMethods.All
+                });
             services.AddMemoryCache();
+            services.AddOptions<GatewaySecurityOptions>().Bind(config.GetSection("Gateway"))
+                .Validate(o => o.IsValid(), "Gateway requires an HTTPS content origin without a path and exact management host names.")
+                .ValidateOnStart();
+            services.AddAntiforgery(o =>
+            {
+                o.HeaderName = BrowserRequestSecurity.HeaderName;
+                o.Cookie.Name = "__Host-TruthGate.Antiforgery";
+                o.Cookie.Path = "/";
+                o.Cookie.SecurePolicy = CookieSecurePolicy.Always;
+                o.Cookie.SameSite = SameSiteMode.Strict;
+            });
+            services.AddCors(options => options.AddPolicy("TruthGatePublic", policy =>
+                policy.AllowAnyOrigin().WithMethods("GET", "HEAD").AllowAnyHeader()));
 
             // Auth & Authorization
             services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
@@ -24,15 +48,18 @@ namespace TruthGate_Web.Extensions
                     o.SlidingExpiration = true;
                     o.ExpireTimeSpan = TimeSpan.FromHours(8);
 
-                    o.Cookie.Path = "/";                     // send to /ipfs/*
+                    o.Cookie.Name = "__Host-TruthGate.Session";
+                    o.Cookie.Path = "/";
                     o.Cookie.SecurePolicy = CookieSecurePolicy.Always;
-                    o.Cookie.SameSite = SameSiteMode.None;    // or None (requires HTTPS) if you ever cross-origin
+                    o.Cookie.SameSite = SameSiteMode.Strict;
                     o.Cookie.HttpOnly = true;
+                    o.Events.OnValidatePrincipal = UserSessionValidator.ValidateCookieAsync;
                 });
 
 
             services.AddAuthorization();
             services.AddCascadingAuthenticationState();
+            services.AddScoped<AuthenticationStateProvider, ConfigRevalidatingAuthenticationStateProvider>();
 
             // Options
             services.Configure<PortOptions>(config.GetSection("Ports"));

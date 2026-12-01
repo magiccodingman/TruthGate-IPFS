@@ -1,4 +1,5 @@
-﻿using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Cors;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Caching.Memory;
 using System.Globalization;
@@ -12,6 +13,7 @@ using TruthGate_Web.Utils;
 
 namespace TruthGate_Web.Controllers
 {
+    [EnableCors("TruthGatePublic")]
     [PublicLimited]
     [ApiController]
     [Route("api/truthgate/v1")]
@@ -22,17 +24,20 @@ namespace TruthGate_Web.Controllers
         private readonly IApiKeyProvider _keys;
         private readonly IMemoryCache _cache;
         private readonly IConfigService _config;
+        private readonly IConfiguration _configuration;
 
         public TruthGateController(
          IHttpClientFactory http,
          IApiKeyProvider keys,
          IConfigService config,
-         IMemoryCache cache)
+         IMemoryCache cache,
+         IConfiguration configuration)
         {
             _http = http;
             _keys = keys;
             _config = config;
             _cache = cache;
+            _configuration = configuration;
         }
 
         // GET /api/truthgate/v1/GetDomainCid
@@ -44,28 +49,14 @@ namespace TruthGate_Web.Controllers
             Response.Headers["X-TruthGate-Effective-Domain"] = effectiveDomain!;
 
             var host = ed!.Domain;
-            var leaf = IpfsGateway.ToSafeLeaf(host) ?? host.ToLowerInvariant();
-
-            const string basePath = "/production/sites";
-            var pathExact = IpfsGateway.NormalizeMfs($"{basePath}/{leaf}");
-            var pathLower = IpfsGateway.NormalizeMfs($"{basePath}/{leaf.ToLowerInvariant()}");
-
-            // No-cache stat: try exact then lowercase
-            string? cid = await IpfsGateway.ResolveMfsFolderToCidAsync(pathExact, _http);
-            var chosenPath = pathExact;
-
+            var sitePath = DomainHelpers.GetSiteMfsPath(ed, _configuration);
+            string? cid = await IpfsGateway.ResolveMfsFolderToCidAsync(sitePath, _http, HttpContext.RequestAborted);
             if (string.IsNullOrWhiteSpace(cid))
-            {
-                cid = await IpfsGateway.ResolveMfsFolderToCidAsync(pathLower, _http);
-                chosenPath = pathLower;
-            }
-
-            if (string.IsNullOrWhiteSpace(cid))
-                return NotFound(new { host, searched = new[] { pathExact, pathLower }, error = "site not found" });
+                return NotFound(new { host, error = "site not found" });
 
             // Convert to both v1 (base32) and v0 (base58btc) via proxy-backed formatter
-            var cidv1 = await IpfsGateway.FormatCidAsync(cid!, version: 1, baseEncoding: "base32", clientFactory: _http, keys: _keys);
-            var cidv0 = await IpfsGateway.FormatCidAsync(cid!, version: 0, baseEncoding: "base58btc", clientFactory: _http, keys: _keys);
+            var cidv1 = await IpfsGateway.FormatCidAsync(cid!, version: 1, baseEncoding: "base32", clientFactory: _http, keys: _keys, ct: HttpContext.RequestAborted);
+            var cidv0 = await IpfsGateway.FormatCidAsync(cid!, version: 0, baseEncoding: "base58btc", clientFactory: _http, keys: _keys, ct: HttpContext.RequestAborted);
 
             return Ok(new DomainCid()
             {
@@ -87,7 +78,7 @@ namespace TruthGate_Web.Controllers
             // Key info (no implicit creation here)
             var peerId = ed.IpnsPeerId;
             if (string.IsNullOrWhiteSpace(peerId) && !string.IsNullOrWhiteSpace(ed.IpnsKeyName))
-                peerId = await TryGetKeyIdAsync(ed.IpnsKeyName!, _http, _keys);
+                peerId = await TryGetKeyIdAsync(ed.IpnsKeyName!, _http, _keys, HttpContext.RequestAborted);
 
             // Pointer/TGP info (always attempt, with short cache)
             var tgpLeaf = string.IsNullOrWhiteSpace(ed.TgpFolderLeaf)
@@ -127,10 +118,10 @@ namespace TruthGate_Web.Controllers
             // files/stat on folder
             {
                 var rest = $"/api/v0/files/stat?arg={Uri.EscapeDataString(IpfsGateway.NormalizeMfs(tgpFolder))}";
-                using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, _http, _keys);
+                using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, _http, _keys, ct: HttpContext.RequestAborted);
                 if (res.IsSuccessStatusCode)
                 {
-                    var txt = await res.Content.ReadAsStringAsync();
+                    var txt = await res.Content.ReadAsStringAsync(HttpContext.RequestAborted);
                     try { using var doc = JsonDocument.Parse(txt); tgpCid = doc.RootElement.GetProperty("Hash").GetString(); }
                     catch { /* ignore */ }
                 }
@@ -139,10 +130,10 @@ namespace TruthGate_Web.Controllers
             // files/read /tgp.json
             {
                 var rest = $"/api/v0/files/read?arg={Uri.EscapeDataString(IpfsGateway.NormalizeMfs($"{tgpFolder}/tgp.json"))}";
-                using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, _http, _keys);
+                using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, _http, _keys, ct: HttpContext.RequestAborted);
                 if (res.IsSuccessStatusCode)
                 {
-                    var txt = await res.Content.ReadAsStringAsync();
+                    var txt = await res.Content.ReadAsStringAsync(HttpContext.RequestAborted);
                     try
                     {
                         using var doc = JsonDocument.Parse(txt);
@@ -157,17 +148,18 @@ namespace TruthGate_Web.Controllers
             var tuple = (tgpCid, current);
             _cache.Set(key, tuple, new MemoryCacheEntryOptions
             {
-                AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(45) // short TTL per TGP spec vibe
-            });
+                AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(45)
+            }.AddExpirationToken(IpfsCacheIndex.GetGlobalToken())
+             .AddExpirationToken(IpfsCacheIndex.GetMfsToken(tgpFolder)));
 
             return tuple;
         }
 
-        private static async Task<string?> TryGetKeyIdAsync(string keyName, IHttpClientFactory http, IApiKeyProvider keys)
+        private static async Task<string?> TryGetKeyIdAsync(string keyName, IHttpClientFactory http, IApiKeyProvider keys, CancellationToken ct)
         {
-            using var res = await ApiProxyEndpoints.SendProxyApiRequest("/api/v0/key/list", http, keys);
+            using var res = await ApiProxyEndpoints.SendProxyApiRequest("/api/v0/key/list", http, keys, ct: ct);
             if (!res.IsSuccessStatusCode) return null;
-            var txt = await res.Content.ReadAsStringAsync();
+            var txt = await res.Content.ReadAsStringAsync(ct);
             try
             {
                 using var doc = JsonDocument.Parse(txt);

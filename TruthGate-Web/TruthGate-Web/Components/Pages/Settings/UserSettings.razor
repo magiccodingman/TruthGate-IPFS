@@ -126,6 +126,7 @@
             if (target != null)
             {
                 target.PasswordHashed = StringHasher.HashString(r.NewPassword);
+                target.SecurityStamp = Guid.NewGuid().ToString("N");
             }
         });
 

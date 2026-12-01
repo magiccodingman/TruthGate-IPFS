@@ -6,7 +6,7 @@ TruthGate decides whether a request belongs to the management application, a pub
 
 Requests by IP address are not treated as mapped site domains. They continue to the authenticated TruthGate application.
 
-An unmapped hostname follows the same management path.
+An unmapped hostname follows the same management path unless `Gateway:ManagementHosts` restricts it. Domain matching uses the actual request host; development query/header host overrides are disabled.
 
 Typical examples:
 
@@ -38,7 +38,7 @@ TruthGate can expose supported forms of:
 /webui/
 ```
 
-These pass through TruthGate's authentication, API-key, TLS, and request-protection behavior rather than publishing Kubo's local listeners directly.
+The RPC proxy accepts an administrative API key or a protected browser session. `/webui` identifies the local node's WebUI CID and serves that trusted application after login. Arbitrary `/ipfs/` and `/ipns/` content redirects to `Gateway:ContentGatewayOrigin`, a separate HTTPS gateway host; otherwise it returns `409`. Public mapped sites serve only their own published content and cannot reach administrative paths.
 
 ## Public metadata
 
@@ -58,7 +58,7 @@ These are TruthGate application assets and circuit endpoints. They are unrelated
 
 ## Order matters
 
-The pipeline applies error handling, request protection, authentication, controllers, mapped-domain behavior, management-host guarding, static assets, and Razor components in deliberate order.
+The pipeline selects endpoint metadata, authenticates the cookie and API key, checks the management host boundary, then applies rate protection. Mapped site content is served before management component authorization. The remaining management routes enforce authorization and antiforgery before executing endpoints.
 
 Changing middleware order can alter security or make a site route capture management traffic. Route changes should include tests for:
 

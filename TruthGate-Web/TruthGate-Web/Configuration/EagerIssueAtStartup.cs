@@ -20,22 +20,15 @@ namespace TruthGate_Web.Configuration
 
         public async Task StartAsync(CancellationToken ct)
         {
-            var config = _config.Get();
-
-            var hosts = config.Domains
-                .Where(domain => bool.TryParse(domain.UseSSL, out var enabled) && enabled)
-                .Select(domain => CertificateInspector.NormalizeHost(domain.Domain ?? string.Empty))
-                .Where(host => host.Length != 0)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var host in _live.EnumerateAuthorizedIpnsHosts())
-                hosts.Add(host);
+            var hosts = _live.EnumerateDesiredHosts();
 
             try
             {
-                await Task.WhenAll(
-                    hosts.Select(host => _live.WarmCacheAsync(host, ct)))
-                    .ConfigureAwait(false);
+                await Parallel.ForEachAsync(hosts, new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = 4,
+                    CancellationToken = ct
+                }, async (host, token) => await _live.WarmCacheAsync(host, token).ConfigureAwait(false));
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {

@@ -1,4 +1,4 @@
-﻿using System.Net;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -46,6 +46,7 @@ internal static class Program
             }
 
             Console.WriteLine($"→ Found {safeCount:n0} safe files; total size ≈ {FormatBytes(totalBytes)}");
+            if (safeCount == 0) throw new Options.BadOptions("The selected root contains no files to publish.");
             if (skipped > 0)
                 Console.WriteLine($"→ Skipped {skipped:n0} file(s) due to unsafe relative paths.");
 
@@ -112,9 +113,9 @@ internal static class Program
                 };
             }
 
-            var client = new HttpClient(handler)
+            using var client = new HttpClient(handler)
             {
-                Timeout = Timeout.InfiniteTimeSpan
+                Timeout = TimeSpan.FromSeconds(opts.TimeoutSeconds)
             };
 
             // If you want to avoid any HTTP/2/ALPN surprises:
@@ -153,7 +154,7 @@ internal static class Program
                 UploadBatch(batch, batchIndex, url, opts, client, rootCanonical, ref sentBytes);
             }
 
-            Console.WriteLine("✔ Done.");
+            Console.WriteLine("✔ Upload accepted. Check the returned publication status URL for completion.");
             return 0;
         }
         catch (Options.BadOptions ex)
@@ -168,7 +169,7 @@ internal static class Program
             Console.Error.WriteLine("❌ HTTP error: " + ex.Message);
             return 3;
         }
-        catch (TaskCanceledException)
+        catch (OperationCanceledException)
         {
             Console.Error.WriteLine("❌ Upload canceled or timed out.");
             return 4;
@@ -220,13 +221,18 @@ internal static class Program
 
         Console.WriteLine($"→ Uploading batch {batchIndex:n0} …");
         using var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = multipart };
-        using var resp = client.Send(req, HttpCompletionOption.ResponseHeadersRead);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(opts.TimeoutSeconds));
+        // ConnectCallback is asynchronous, and the same deadline also bounds reading the status body.
+        using var resp = client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeout.Token).GetAwaiter().GetResult();
 
         if (!resp.IsSuccessStatusCode)
         {
-            string body = SafeReadString(resp);
+            string body = SafeReadString(resp, timeout.Token);
             throw new HttpRequestException($"Server responded {((int)resp.StatusCode)} {resp.ReasonPhrase}. Body: {Truncate(body, 800)}");
         }
+
+        var responseBody = SafeReadString(resp, timeout.Token);
+        if (!string.IsNullOrWhiteSpace(responseBody)) Console.WriteLine(responseBody);
 
         long batchBytes = 0;
         foreach (var p in batch)
@@ -395,9 +401,10 @@ internal static class Program
 
     // -------------------------------------------------------------------------
 
-    static string SafeReadString(HttpResponseMessage resp)
+    static string SafeReadString(HttpResponseMessage resp, CancellationToken ct)
     {
-        try { return resp.Content.ReadAsStringAsync().GetAwaiter().GetResult(); }
+        try { return resp.Content.ReadAsStringAsync(ct).GetAwaiter().GetResult(); }
+        catch (OperationCanceledException) { throw; }
         catch { return ""; }
     }
 
@@ -443,7 +450,7 @@ internal static class Program
 
             OPTIONAL:
               --insecure            Skip TLS certificate validation (like curl -k)
-              --batchSize <int>     Files per request (default 0). Use 0 for one giant request.
+              --batchSize <int>     Must be 0. Chunked publication sessions are not supported.
               --timeoutSeconds <n>  Whole-request timeout (default 604,800)
               --verbose             Print each file's relative name
               -h | --help           Show this help
@@ -520,7 +527,7 @@ internal static class Program
             if (string.IsNullOrWhiteSpace(UserIp)) throw new BadOptions("Missing --userIp.");
             if (string.IsNullOrWhiteSpace(Root)) throw new BadOptions("Missing --root.");
             if (!Directory.Exists(Root)) throw new BadOptions($"Root does not exist: {Root}");
-            if (BatchSize < 0) throw new BadOptions("--batchSize must be >= 0");
+            if (BatchSize != 0) throw new BadOptions("--batchSize must be 0: the server publishes each request as a complete site; partial batches are unsafe.");
             if (TimeoutSeconds <= 0) throw new BadOptions("--timeoutSeconds must be > 0");
         }
 
