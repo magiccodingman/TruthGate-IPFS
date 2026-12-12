@@ -7,6 +7,7 @@ Production deployment is Docker-first.
 - [Docker installation](docker.md)
 - [First run](first-run.md)
 - [Networking](networking.md)
+- [Opt-in hybrid admin TLS](hybrid-admin-tls.md)
 - [Configuration](configuration.md)
 - [Storage and backups](storage-and-backups.md)
 - [Updating](updating.md)

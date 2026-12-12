@@ -1,0 +1,27 @@
+# Explicit opt-in overlay. The stock compose.yaml can be used on its own.
+services:
+  truthgate:
+    ports:
+      - "${TRUTHGATE_PILOT_BIND_IP:-127.0.0.1}:${TRUTHGATE_PILOT_PORT:-8443}:8443/tcp"
+
+  hybrid-admin:
+    image: haproxy:3.2-trixie@sha256:1333a4043a1ede2a5573958dc4cd640248c14f67d046b4db25b7d089ab0dc30f
+    network_mode: service:truthgate
+    depends_on:
+      truthgate:
+        condition: service_healthy
+        restart: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TRUTHGATE_PILOT_HOST: ${TRUTHGATE_PILOT_HOST:?Set the dedicated admin DNS hostname}
+    volumes:
+      - ./docker/hybrid-admin/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - type: bind
+        source: ${TRUTHGATE_PILOT_CERT_DIR:?Set the directory containing edge.pem and origin-ca.pem}
+        target: /certs
+        read_only: true
+        bind:
+          create_host_path: false
