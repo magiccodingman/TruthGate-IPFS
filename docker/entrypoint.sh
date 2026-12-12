@@ -158,11 +158,9 @@ if [[ ! -s "${TRUTHGATE_CONFIG_PATH}" ]]; then
 
     export TRUTHGATE_BOOTSTRAP_ADMIN_PASSWORD="${bootstrap_password}"
     log "First-run administrator account: admin"
-    log "First-run administrator password: ${bootstrap_password}"
-    log "The password is retained at ${bootstrap_password_file} until the TruthGate config is persisted."
-else
-    rm -f "${bootstrap_password_file}"
-    unset TRUTHGATE_BOOTSTRAP_ADMIN_PASSWORD || true
+    if [[ -s "${bootstrap_password_file}" ]]; then
+        log "Read the generated password from the protected file ${bootstrap_password_file} before rotating the account."
+    fi
 fi
 
 /usr/local/bin/truthgate-configure-kubo

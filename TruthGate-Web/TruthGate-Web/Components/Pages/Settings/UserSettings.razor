@@ -8,6 +8,7 @@
 @rendermode InteractiveServer
 
 
+<ManagementSessionView>
 <MudContainer Class="py-3" MaxWidth="MudBlazor.MaxWidth.Medium">
  
         <div class="flex items-center justify-between mb-4">
@@ -16,15 +17,6 @@
             <MudButton Variant="Variant.Filled" OnClick="AddUser" Color="Color.Primary"
             StartIcon="@Icons.Material.Filled.PersonAdd">Add User</MudButton>
         </div>
-
-        @if (IsAdminUsingDefault)
-        {
-            <MudAlert Severity="Severity.Error" Variant="Variant.Filled" Class="mb-4">
-                <MudText Typo="Typo.subtitle1" Class="font-semibold">
-                    ⚠️ Critical: The <b>admin</b> account is using the <b>default password hash</b>. Change it immediately.
-                </MudText>
-            </MudAlert>
-        }
 
         <MudTable Items="_users" Dense="true" Hover="true" Bordered="true">
             <HeaderContent>
@@ -54,11 +46,11 @@
         </MudTable>
  
 </MudContainer>
+</ManagementSessionView>
 
 @code
 {
     private List<UserAccount> _users = new();
-    private bool IsAdminUsingDefault { get; set; }
 
     protected override void OnInitialized()
     {
@@ -73,8 +65,6 @@
             .OrderBy(u => u.UserName, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        var admin = _users.FirstOrDefault(u => string.Equals(u.UserName, "admin", StringComparison.OrdinalIgnoreCase));
-        IsAdminUsingDefault = admin != null && string.Equals(admin.PasswordHashed?.Trim(), Config.DefaultAdminHash, StringComparison.Ordinal);
         StateHasChanged();
     }
 
@@ -126,6 +116,7 @@
             if (target != null)
             {
                 target.PasswordHashed = StringHasher.HashString(r.NewPassword);
+                target.SecurityStamp = Guid.NewGuid().ToString("N");
             }
         });
 

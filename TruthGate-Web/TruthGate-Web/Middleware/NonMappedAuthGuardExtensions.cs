@@ -1,114 +1,48 @@
-﻿using Microsoft.Extensions.Options;
-using TruthGate_Web.Models;
+using Microsoft.AspNetCore.Authorization;
+using TruthGate_Web.Security;
 using TruthGate_Web.Utils;
 
-namespace TruthGate_Web.Middleware
+namespace TruthGate_Web.Middleware;
+
+public static class NonMappedAuthGuardExtensions
 {
-    public static class NonMappedAuthGuardExtensions
-    {
-        public static IApplicationBuilder UseNonMappedDomainAuthGuard(this IApplicationBuilder app)
+    public static IApplicationBuilder UseNonMappedDomainAuthGuard(this IApplicationBuilder app) =>
+        app.Use(async (context, next) =>
         {
-            app.UseWhen(ctx => !DomainHelpers.IsMappedDomain(ctx), secured =>
+            if (DomainHelpers.IsMappedDomain(context))
             {
-                secured.Use(async (ctx, next) =>
-                {
-                    var env = ctx.RequestServices.GetRequiredService<IWebHostEnvironment>();
-
-                    // If domain is mapped, always bypass
-                    var mfsPath = DomainHelpers.GetMappedDomain(ctx);
-                    if (!string.IsNullOrWhiteSpace(mfsPath))
-                    {
-                        ctx.Response.StatusCode = StatusCodes.Status404NotFound;
-                        return;
-                    }
-
-                    var path = (ctx.Request.Path.Value ?? "").ToLowerInvariant();
-
-                    // Always bypass /login and /auth
-                    if (path.StartsWith("/login") || path.StartsWith("/auth") || path.StartsWith("/api")
-                    || path.StartsWith("/_content") || path.StartsWith("/_framework")
-                    || path.StartsWith("/.well-known") || path.StartsWith("/_acme")
-                    || path.StartsWith("/manifest.json")
-                    )
-                    {
-                        if (ctx.Request.Path.Equals("/login", StringComparison.OrdinalIgnoreCase)
-                            && (ctx.User.Identity?.IsAuthenticated ?? false))
-                        {
-                            ctx.Response.Redirect("/");
-                            return;
-                        }
-
-
-                        await next();
-                        return;
-                    }
-
-                    // If it's a file in wwwroot, bypass
-                    if (IsRequestingWwwrootFile(env, path))
-                    {
-                        await next();
-                        return;
-                    }
-
-                    
-
-                    // Preflight requests bypass
-                    if (HttpMethods.IsOptions(ctx.Request.Method) || HttpMethods.IsHead(ctx.Request.Method))
-                    {
-                        await next();
-                        return;
-                    }
-
-                    // Require authentication for everything else
-                    var authed = ctx.User?.Identity?.IsAuthenticated ?? false;
-                    if (!authed)
-                    {
-                        if (TruthGate_Web.Utils.RequestHelpers.IsHtmlRequest(ctx.Request))
-                        {
-                            var dest = ctx.Request.Path + ctx.Request.QueryString;
-                            ctx.Response.Redirect("/login?returnUrl=" + Uri.EscapeDataString(dest));
-                        }
-                        else
-                        {
-                            ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                        }
-                        return;
-                    }
-
-                    await next();
-                });
-            });
-
-            return app;
-        }
-
-        public static bool IsRequestingWwwrootFile(IWebHostEnvironment env, string requestPath)
-        {
-            if (env is null || string.IsNullOrEmpty(requestPath))
-                return false;
-
-            // Fallback if WebRootPath is null (can happen under some hosting setups)
-            var webRoot = env?.WebRootPath;
-            if (string.IsNullOrEmpty(webRoot))
-            {
-                // AppContext.BaseDirectory points at the publish folder at runtime
-                var fallback = Path.Combine(AppContext.BaseDirectory, "wwwroot");
-                if (Directory.Exists(fallback))
-                    webRoot = fallback;
-                else
-                    return false; // No webroot to treat as not a static file
+                await next();
+                return;
             }
+            var endpoint = context.GetEndpoint();
+            // Trust matched endpoint metadata, never a lexical URL prefix or HTTP verb.
+            if (endpoint?.Metadata.GetMetadata<IAllowAnonymous>() is not null ||
+                endpoint?.Metadata.GetMetadata<PublicLimitedAttribute>() is not null ||
+                endpoint?.Metadata.GetMetadata<AdminProtectedAttribute>() is not null ||
+                endpoint?.Metadata.GetMetadata<AcmeChallengeEndpointAttribute>() is not null)
+            {
+                await next();
+                return;
+            }
+            if (context.User.Identity?.IsAuthenticated != true)
+            {
+                if (RequestHelpers.IsHtmlRequest(context.Request))
+                {
+                    var destination = context.Request.Path + context.Request.QueryString;
+                    context.Response.Redirect("/login?returnUrl=" + Uri.EscapeDataString(destination));
+                }
+                else context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return;
+            }
+            await next();
+        });
 
-            // Normalize the request path (/foo -> foo)
-            var relative = requestPath.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
-
-            // Prevent path traversal
-            if (relative.Contains("..")) return false;
-
-            var full = Path.Combine(webRoot, relative);
-            return File.Exists(full);
-        }
-
+    public static bool IsRequestingWwwrootFile(IWebHostEnvironment env, string requestPath)
+    {
+        if (env is null || !ContentIdentifier.IsSafePath(requestPath)) return false;
+        var root = env.WebRootPath ?? Path.Combine(AppContext.BaseDirectory, "wwwroot");
+        var fullRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var fullPath = Path.GetFullPath(Path.Combine(fullRoot, requestPath.TrimStart('/')));
+        return fullPath.StartsWith(fullRoot, StringComparison.Ordinal) && File.Exists(fullPath);
     }
-
 }

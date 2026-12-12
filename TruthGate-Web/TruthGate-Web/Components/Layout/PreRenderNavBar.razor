@@ -49,6 +49,7 @@
         Class="me-2" />
 
         <form method="post" action="/auth/logout">
+            <AntiforgeryToken />
             <MudButton ButtonType="ButtonType.Submit"
             Variant="Variant.Filled"
             Color="Color.Primary"
@@ -91,12 +92,10 @@
                     @("Light Mode")
                 }
             </MudMenuItem>
-            <MudMenuItem OnClick="LogOut">
-
-                <MudIcon Icon="@Icons.Material.Filled.Logout" Class="me-2" />
-                @("Log Out")          
-
-            </MudMenuItem>
+            <form method="post" action="/auth/logout">
+                <AntiforgeryToken />
+                <MudButton ButtonType="ButtonType.Submit" StartIcon="@Icons.Material.Filled.Logout">Log Out</MudButton>
+            </form>
 
         </MudMenu>
     </MudHidden>
@@ -109,28 +108,6 @@
 @code {
 
     [Inject] NavigationManager Nav { get; set; } = default!;
-
-    private async Task LogOut()
-    {
-        try
-        {
-            using var http = new HttpClient { BaseAddress = new Uri(Nav.BaseUri) };
-
-            // If logout endpoint is POST
-            await http.PostAsync("/auth/logout", null);
-
-            // If it’s GET-based instead, use:
-            // await http.GetAsync("/auth/logout");
-
-            Nav.NavigateTo("/login", forceLoad: true);
-        }
-        catch
-        {
-            // Even if request fails, still redirect to login
-            Nav.NavigateTo("/login", forceLoad: true);
-        }
-    }
-
 
     private bool _isDarkMode { get; set; } = true;
     private const string ThemeKey = "theme-mode";

@@ -36,10 +36,12 @@ namespace TruthGate_Web.Services
                 {
                     await _fallback.EnsureFreshAsync(stoppingToken).ConfigureAwait(false);
 
-                    var hosts = GetDesiredHosts();
-                    await Task.WhenAll(
-                        hosts.Select(host => _live.ReconcileAsync(host, stoppingToken)))
-                        .ConfigureAwait(false);
+                    var hosts = _live.EnumerateDesiredHosts();
+                    await Parallel.ForEachAsync(hosts, new ParallelOptions
+                    {
+                        MaxDegreeOfParallelism = 2,
+                        CancellationToken = stoppingToken
+                    }, async (host, token) => await _live.ReconcileAsync(host, token).ConfigureAwait(false));
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
@@ -59,22 +61,6 @@ namespace TruthGate_Web.Services
                     break;
                 }
             }
-        }
-
-        private HashSet<string> GetDesiredHosts()
-        {
-            var config = _config.Get();
-
-            var hosts = config.Domains
-                .Where(domain => bool.TryParse(domain.UseSSL, out var enabled) && enabled)
-                .Select(domain => CertificateInspector.NormalizeHost(domain.Domain ?? string.Empty))
-                .Where(host => host.Length != 0)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var host in _live.EnumerateAuthorizedIpnsHosts())
-                hosts.Add(host);
-
-            return hosts;
         }
 
         private async Task WaitForApplicationStartedAsync(CancellationToken stoppingToken)

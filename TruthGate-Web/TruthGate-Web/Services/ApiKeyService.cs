@@ -31,7 +31,8 @@ namespace TruthGate_Web.Services
 
         public string GetCurrentKey() => _state.Value;
 
-        public bool IsValid(string? apiKey) => !string.IsNullOrEmpty(apiKey) && apiKey == _state.Value;
+        public bool IsValid(string? apiKey) => !string.IsNullOrEmpty(apiKey)
+            && Utils.RequestHelpers.SafeEquals(apiKey, _state.Value);
 
         public DateTimeOffset CreatedAt => _state.CreatedAt;
 

@@ -16,6 +16,7 @@
 @rendermode InteractiveServer
 @inject IApiKeyProvider Keys
 
+<ManagementSessionView>
 <MudContainer Class="py-3" MaxWidth="MaxWidth.Large">
     <div class="flex items-center justify-between mb-4">
         <MudText Typo="Typo.h3">Pinned IPNS</MudText>
@@ -198,6 +199,7 @@
         </PagerContent>
     </MudTable>
 </MudContainer>
+</ManagementSessionView>
 
 @code {
     private const string ManagedRoot = "/production/pinned";

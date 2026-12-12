@@ -1,6 +1,7 @@
-﻿using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc;
 using TruthGate_Web.Configuration;
 using TruthGate_Web.Services;
+using TruthGate_Web.Security;
 
 namespace TruthGate_Web.Extensions
 {
@@ -12,7 +13,7 @@ namespace TruthGate_Web.Extensions
 
             app.MapGet("/.well-known/acme-challenge/{token}",
     ([FromRoute] string token, [FromServices] IAcmeChallengeStore store)
-        => Results.Text(store.TryGetContent(token) ?? "", "text/plain"));
+        => Results.Text(store.TryGetContent(token) ?? "", "text/plain")).AllowAnonymous().WithMetadata(new AcmeChallengeEndpointAttribute());
 
             if (app.Environment.IsDevelopment())
             {

@@ -1,4 +1,5 @@
-﻿using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Options;
+using System.Globalization;
 using System.Net;
 using TruthGate_Web.Models;
 using TruthGate_Web.Services;
@@ -7,64 +8,37 @@ namespace TruthGate_Web.Utils
 {
     public static class DomainHelpers
     {
-        /// <summary>
-        /// Returns the MFS folder for the mapped domain, or null if the current host is not mapped.
-        /// The folder is built as "/{SitesRootBasePath}/{domain}" (default SitesRootBasePath = "production/sites").
-        /// </summary>
-        public static string? GetMappedDomain(HttpContext ctx)
+        private static readonly object MappingItem = new();
+        private sealed record RequestMapping(string? Path, string? Redirect);
+
+        /// <summary>Returns the mapped domain's persisted site path, if any.</summary>
+        public static string? GetMappedDomain(HttpContext ctx) => ResolveMapping(ctx)?.Path;
+
+        public static string? GetRedirectUrl(HttpContext ctx) => ResolveMapping(ctx)?.Redirect;
+
+        private static RequestMapping? ResolveMapping(HttpContext ctx)
         {
-            var configSvc = ctx.RequestServices.GetRequiredService<IConfigService>();
-            var configuration = ctx.RequestServices.GetRequiredService<IConfiguration>();
-
-            var hostToMatch = GetEffectiveHost(ctx);
-            if (string.IsNullOrWhiteSpace(hostToMatch)) return null;
-
-            // If it's an IP address request, skip mapping
-            if (IPAddress.TryParse(hostToMatch, out _)) return null;
-
-            var cfg = configSvc.Get();
-            if (cfg?.Domains == null || cfg.Domains.Count == 0) return null;
-
-            // 1) Exact domain mapping first
-            var direct = cfg.Domains.FirstOrDefault(d =>
-                !string.IsNullOrWhiteSpace(d?.Domain) &&
-                string.Equals(d.Domain.Trim(), hostToMatch.Trim(), StringComparison.OrdinalIgnoreCase));
-
-            if (direct is not null)
-            {
-                var basePath = (configuration["SitesRootBasePath"] ?? "production/sites").Trim().Trim('/');
-                return "/" + basePath + "/" + direct.Domain.Trim();
-            }
-
-            // 2) Wildcard IPNS mapping -> **emulate the domain's SITE folder**, not TGP
-            var wc = cfg.IpnsWildCardSubDomain?.WildCardSubDomain?.Trim();
-            if (!string.IsNullOrWhiteSpace(wc))
-            {
-                var maybeSitePath = TryResolveWildcardToSitePath(cfg, hostToMatch, wc, configuration);
-                if (!string.IsNullOrWhiteSpace(maybeSitePath))
-                    return maybeSitePath;
-            }
-
-            return null;
+            if (ctx.Items.TryGetValue(MappingItem, out var cached)) return (RequestMapping?)cached;
+            var mapping = ReadMapping(ctx);
+            ctx.Items[MappingItem] = mapping;
+            return mapping;
         }
 
-        public static string? GetRedirectUrl(HttpContext ctx)
+        private static RequestMapping? ReadMapping(HttpContext ctx)
         {
-            var configSvc = ctx.RequestServices.GetRequiredService<IConfigService>();
+            var host = GetEffectiveHost(ctx);
+            if (string.IsNullOrWhiteSpace(host) || IPAddress.TryParse(host, out _)) return null;
+            var config = ctx.RequestServices.GetRequiredService<IConfigService>().Get();
+            if (config.Domains is not { Count: > 0 }) return null;
 
-            var hostToMatch = GetEffectiveHost(ctx);
-            if (string.IsNullOrWhiteSpace(hostToMatch)) return null;
-            if (IPAddress.TryParse(hostToMatch, out _)) return null;
+            var settings = ctx.RequestServices.GetRequiredService<IConfiguration>();
+            var direct = config.Domains.FirstOrDefault(domain =>
+                string.Equals(NormalizeHost(domain?.Domain), host, StringComparison.Ordinal));
+            if (direct is not null) return new RequestMapping(GetSiteMfsPath(direct, settings), direct.RedirectUrl);
 
-            var cfg = configSvc.Get();
-            if (cfg?.Domains == null || cfg.Domains.Count == 0) return null;
-
-            // Only exact domain matches can have redirects.
-            var match = cfg.Domains.FirstOrDefault(d =>
-                !string.IsNullOrWhiteSpace(d?.Domain) &&
-                string.Equals(d.Domain.Trim(), hostToMatch.Trim(), StringComparison.OrdinalIgnoreCase));
-
-            return match?.RedirectUrl;
+            var wildcard = NormalizeHost(config.IpnsWildCardSubDomain?.WildCardSubDomain);
+            var path = string.IsNullOrWhiteSpace(wildcard) ? null : TryResolveWildcardToSitePath(config, host, wildcard, settings);
+            return path is null ? null : new RequestMapping(path, null);
         }
 
         // NEW: wildcard -> site path
@@ -97,13 +71,20 @@ namespace TruthGate_Web.Utils
 
             if (ed is null) return null;
 
-            // Build SITE path (not TGP)
-            var siteLeaf = string.IsNullOrWhiteSpace(ed.SiteFolderLeaf)
-                ? (IpfsGateway.ToSafeLeaf(ed.Domain) ?? ed.Domain.ToLowerInvariant())
-                : ed.SiteFolderLeaf;
+            return GetSiteMfsPath(ed, configuration);
+        }
 
+        public static string GetSiteMfsPath(EdgeDomain domain, IConfiguration configuration)
+        {
+            var leaf = string.IsNullOrWhiteSpace(domain.SiteFolderLeaf)
+                ? IpfsGateway.ToSafeLeaf(domain.Domain)
+                : IpfsGateway.ToSafeLeaf(domain.SiteFolderLeaf);
+            if (string.IsNullOrWhiteSpace(leaf) || leaf == ".")
+                throw new InvalidOperationException("Invalid site folder name.");
             var basePath = (configuration["SitesRootBasePath"] ?? "production/sites").Trim().Trim('/');
-            return IpfsGateway.NormalizeMfs($"/{basePath}/{siteLeaf}");
+            if (basePath.Split('/').Any(p => p is "." or ".." || p.Contains('\\')))
+                throw new InvalidOperationException("Invalid SitesRootBasePath.");
+            return IpfsGateway.NormalizeMfs($"/{basePath}/{leaf}");
         }
 
         private static string? TryResolveWildcardToTgpPath(TruthGate_Web.Models.Config cfg, string host, string wildcardRoot)
@@ -150,31 +131,20 @@ namespace TruthGate_Web.Utils
         }
 
         /// <summary>
-        /// Returns the effective host for the current request.
-        /// - In Development, honors appsettings: DevEmulateHost (if present).
-        /// - Also (in Development), allows overrides via ?__host= and X-Dev-Host for convenience.
-        /// - Otherwise, uses Request.Host.Host.
+        /// Returns the canonical actual request host. Content/admin origin separation must not be
+        /// changed by query parameters, preview headers, or development emulation settings.
         /// </summary>
         public static string GetEffectiveHost(HttpContext ctx)
         {
-            var env = ctx.RequestServices.GetRequiredService<IWebHostEnvironment>();
-            var config = ctx.RequestServices.GetRequiredService<IConfiguration>();
+            return NormalizeHost(ctx.Request.Host.Host);
+        }
 
-            string host = ctx.Request.Host.Host ?? string.Empty;
-
-            if (env.IsDevelopment())
-            {
-                var emulate = (config["DevEmulateHost"] ?? string.Empty).Trim();
-                if (!string.IsNullOrWhiteSpace(emulate))
-                    return emulate;
-
-                // Optional dev-only helpers
-                var qHost = ctx.Request.Query["__host"].FirstOrDefault();
-                var hHost = ctx.Request.Headers["X-Dev-Host"].FirstOrDefault();
-                host = qHost ?? hHost ?? host;
-            }
-
-            return host;
+        private static string NormalizeHost(string? host)
+        {
+            var value = (host ?? string.Empty).Trim().TrimEnd('.');
+            if (IPAddress.TryParse(value.Trim('[', ']'), out var address)) return address.ToString();
+            try { return new IdnMapping().GetAscii(value).ToLowerInvariant(); }
+            catch (ArgumentException) { return string.Empty; }
         }
 
 

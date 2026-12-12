@@ -36,6 +36,7 @@
 
             <!-- Give the form an id for JS fallback -->
             <form id="login-form" method="post" action="/auth/login" novalidate>
+                <AntiforgeryToken />
                 <input type="hidden" name="returnUrl" value="@returnUrl" />
 
                 <!-- Username -->

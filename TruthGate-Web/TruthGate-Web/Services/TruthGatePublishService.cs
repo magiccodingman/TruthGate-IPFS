@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Components.Forms;
+using Microsoft.AspNetCore.Components.Forms;
 using System.Text.Json;
 using System.Text;
 using TruthGate_Web.Endpoints;
@@ -9,7 +9,6 @@ using static TruthGate_Web.Components.Pages.Settings.Shared.PublishDialog;
 using Microsoft.AspNetCore.WebUtilities;
 using static System.Net.WebRequestMethods;
 using Microsoft.Net.Http.Headers;
-using Microsoft.AspNetCore.WebUtilities;
 namespace TruthGate_Web.Services
 {
     public sealed class TruthGatePublishService : ITruthGatePublishService
@@ -18,9 +17,10 @@ namespace TruthGate_Web.Services
         private readonly IPublishQueue _queue;
         private readonly IHttpClientFactory _http;
         private readonly IApiKeyProvider _keys;
+        private readonly IConfiguration _configuration;
 
-        public TruthGatePublishService(IConfigService cfg, IPublishQueue queue, IHttpClientFactory http, IApiKeyProvider keys)
-            => (_cfg, _queue, _http, _keys) = (cfg, queue, http, keys);
+        public TruthGatePublishService(IConfigService cfg, IPublishQueue queue, IHttpClientFactory http, IApiKeyProvider keys, IConfiguration configuration)
+            => (_cfg, _queue, _http, _keys, _configuration) = (cfg, queue, http, keys, configuration);
 
         // ---------- helpers (same as your controller logic) ----------
         private static string Clean(string? s)
@@ -132,7 +132,7 @@ namespace TruthGate_Web.Services
         private List<PublishItem> FromBrowserFiles(IEnumerable<(IBrowserFile File, string RelPath)> files)
         {
             var list = files
-                .Where(n => n.File is not null && n.File.Size > 0)
+                .Where(n => n.File is not null)
                 .Select(n =>
                 {
                     var rel = Clean(n.RelPath ?? string.Empty).Replace('\\', '/').TrimStart('/');
@@ -166,24 +166,26 @@ namespace TruthGate_Web.Services
         {
             var (ed, siteLeaf, tgpLeaf) = await EnsureDomainLeavesAsync(domain);
 
-            // Create staging root with a RAW subfolder we can safely write into
-            var jobId = Guid.NewGuid().ToString("N");
+            // Keep transport staging outside the site tree, so an uploaded folder named "raw" is ordinary content.
+            var jobId = $"{DateTimeOffset.UtcNow:yyyyMMddHHmmssfff}-{Guid.NewGuid():N}";
             var stagingRoot = IpfsGateway.NormalizeMfs($"/staging/sites/{siteLeaf}/{jobId}");
-            var rawRoot = IpfsGateway.NormalizeMfs($"{stagingRoot}/raw");
+            var rawRoot = IpfsGateway.NormalizeMfs($"/staging/uploads/{siteLeaf}/{jobId}");
 
-            await IpfsAdmin.FilesMkdirAsync(stagingRoot, _http, _keys, ct);
-            await IpfsAdmin.FilesMkdirAsync(rawRoot, _http, _keys, ct);
-
+            using var upload = PublishStagingRegistry.Track(stagingRoot);
+            using var rawUpload = PublishStagingRegistry.Track(rawRoot);
             var uploadedRels = new List<string>();
             var count = 0;
 
             try
             {
+                await IpfsAdmin.FilesMkdirAsync(stagingRoot, _http, _keys, ct);
+                await IpfsAdmin.FilesMkdirAsync(rawRoot, _http, _keys, ct);
                 MultipartSection? section;
                 while ((section = await reader.ReadNextSectionAsync(ct)) is not null)
                 {
                     // Pull raw header values (can be multiple)
-                    section.Headers.TryGetValue("Content-Disposition", out var cdValues);
+                    var cdValues = section.Headers is not null && section.Headers.TryGetValue("Content-Disposition", out var headerValues)
+                        ? headerValues : default;
 
                     ContentDispositionHeaderValue? disp = null;
                     if (cdValues.Count > 0)
@@ -203,7 +205,7 @@ namespace TruthGate_Web.Services
 
                     if (!isFile) continue;
 
-                    var relRaw = disp.FileNameStar.Value ?? disp.FileName.Value ?? disp.Name.Value;
+                    var relRaw = HeaderUtilities.RemoveQuotes(disp!.FileNameStar.HasValue ? disp.FileNameStar : disp.FileName).Value;
                     var rel = Clean(relRaw ?? string.Empty).Replace('\\', '/').TrimStart('/');
 
                     if (string.IsNullOrWhiteSpace(rel))
@@ -231,7 +233,7 @@ namespace TruthGate_Web.Services
                 var moveMap = BuildNormalizationMap(uploadedRels);
 
                 // Validation: ensure a root index.html will exist
-                if (!moveMap.Values.Any(v => v.Equals("index.html", StringComparison.OrdinalIgnoreCase)))
+                if (!moveMap.Values.Any(v => v.Equals("index.html", StringComparison.Ordinal)))
                     throw new InvalidOperationException("No index.html detected at site root after normalization.");
 
                 // Server-side moves inside MFS (no re-upload)
@@ -267,13 +269,13 @@ namespace TruthGate_Web.Services
                     StagingRoot: stagingRoot,
                     Note: $"API publish streamed {DateTimeOffset.UtcNow:o}");
 
-                var enqueuedId = await _queue.EnqueueAsync(job);
+                var enqueuedId = await _queue.EnqueueAsync(job, ct);
                 return (enqueuedId, count);
             }
             catch
             {
                 // On any failure, nuke the staging area so nothing sticks around
-                await SafeRmAsync(stagingRoot, recursive: true, ct);
+                await CleanupFailedUploadAsync(stagingRoot, rawRoot);
                 throw;
             }
         }
@@ -300,6 +302,13 @@ namespace TruthGate_Web.Services
             }
         }
 
+        private async Task CleanupFailedUploadAsync(string stagingRoot, string? rawRoot = null)
+        {
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await SafeRmAsync(stagingRoot, recursive: true, cleanup.Token);
+            if (rawRoot is not null) await SafeRmAsync(rawRoot, recursive: true, cleanup.Token);
+        }
+
         /// <summary>
         /// Returns a mapping from original uploaded rel (under /raw) to final normalized rel.
         /// Mirrors your previous normalization:
@@ -309,11 +318,13 @@ namespace TruthGate_Web.Services
         private Dictionary<string, string> BuildNormalizationMap(IEnumerable<string> rels)
         {
             var list = rels.ToList();
+            if (list.Distinct(StringComparer.Ordinal).Count() != list.Count)
+                throw new InvalidOperationException("Duplicate upload paths are not allowed.");
             var map = list.ToDictionary(r => r, r => r); // start as identity
 
             // 1) Strip common first folder
             var prefix = CommonFirstFolderPrefix(map.Values);
-            if (!string.IsNullOrEmpty(prefix) && !prefix.Equals("index.html", StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrEmpty(prefix) && !prefix.Equals("index.html", StringComparison.Ordinal))
             {
                 foreach (var k in list)
                 {
@@ -324,7 +335,7 @@ namespace TruthGate_Web.Services
             }
 
             // 2) If still no root index.html, strip X/ when X/index.html exists
-            if (!map.Values.Any(v => v.Equals("index.html", StringComparison.OrdinalIgnoreCase)))
+            if (!map.Values.Any(v => v.Equals("index.html", StringComparison.Ordinal)))
             {
                 var firstIx = map.Values.FirstOrDefault(v => v.EndsWith("/index.html", StringComparison.OrdinalIgnoreCase));
                 if (!string.IsNullOrEmpty(firstIx))
@@ -339,6 +350,8 @@ namespace TruthGate_Web.Services
                 }
             }
 
+            if (map.Values.Distinct(StringComparer.Ordinal).Count() != map.Count)
+                throw new InvalidOperationException("Upload paths collide after root-folder normalization.");
             return map;
         }
 
@@ -360,42 +373,53 @@ namespace TruthGate_Web.Services
 
             // 1) Normalize relative paths (strip common folder, ensure root index.html)
             NormalizeRelativesInPlace(items);
+            if (items.Select(i => i.Rel).Distinct(StringComparer.Ordinal).Count() != items.Count)
+                throw new InvalidOperationException("Upload paths collide after root-folder normalization.");
 
-            if (!items.Any(t => t.Rel.Equals("index.html", StringComparison.OrdinalIgnoreCase)))
+            if (!items.Any(t => t.Rel.Equals("index.html", StringComparison.Ordinal)))
                 throw new InvalidOperationException("No index.html detected at site root after normalization.");
 
             // 2) Stage to MFS
-            var jobId = Guid.NewGuid().ToString("N");
+            var jobId = $"{DateTimeOffset.UtcNow:yyyyMMddHHmmssfff}-{Guid.NewGuid():N}";
             var stagingRoot = IpfsGateway.NormalizeMfs($"/staging/sites/{siteLeaf}/{jobId}");
-            await IpfsAdmin.FilesMkdirAsync(stagingRoot, _http, _keys, ct);
-
-            foreach (var it in items)
+            using var upload = PublishStagingRegistry.Track(stagingRoot);
+            try
             {
-                var dest = IpfsGateway.NormalizeMfs($"{stagingRoot}/{it.Rel}");
-                try
+                await IpfsAdmin.FilesMkdirAsync(stagingRoot, _http, _keys, ct);
+
+                foreach (var it in items)
                 {
-                    await using var src = await it.OpenAsync(ct);
-                    await IpfsAdmin.FilesWriteAsync(dest, src, _http, _keys, it.ContentType, ct);
+                    var dest = IpfsGateway.NormalizeMfs($"{stagingRoot}/{it.Rel}");
+                    try
+                    {
+                        await using var src = await it.OpenAsync(ct);
+                        await IpfsAdmin.FilesWriteAsync(dest, src, _http, _keys, it.ContentType, ct);
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        // Preserve original rel for debugging; OpenAsync keeps source-specific behavior encapsulated
+                        throw new InvalidOperationException($"Path traversal not allowed for '{it.Rel}'. {ex.Message}");
+                    }
                 }
-                catch (InvalidOperationException ex)
-                {
-                    // Preserve original rel for debugging; OpenAsync keeps source-specific behavior encapsulated
-                    throw new InvalidOperationException($"Path traversal not allowed for '{it.Rel}'. {ex.Message}");
-                }
+
+                await AddIpnsKeyIfKnownAsync(stagingRoot, ed.IpnsPeerId, ct);
+
+                // 3) Enqueue publish job
+                var job = new PublishJob(
+                    Domain: ed.Domain,
+                    SiteLeaf: siteLeaf,
+                    TgpLeaf: tgpLeaf,
+                    StagingRoot: stagingRoot,
+                    Note: $"{note} {DateTimeOffset.UtcNow:o}");
+
+                var enqueuedId = await _queue.EnqueueAsync(job, ct);
+                return (enqueuedId, items.Count);
             }
-
-            await AddIpnsKeyIfKnownAsync(stagingRoot, ed.IpnsPeerId, ct);
-
-            // 3) Enqueue publish job
-            var job = new PublishJob(
-                Domain: ed.Domain,
-                SiteLeaf: siteLeaf,
-                TgpLeaf: tgpLeaf,
-                StagingRoot: stagingRoot,
-                Note: $"{note} {DateTimeOffset.UtcNow:o}");
-
-            var enqueuedId = await _queue.EnqueueAsync(job);
-            return (enqueuedId, items.Count);
+            catch
+            {
+                await CleanupFailedUploadAsync(stagingRoot);
+                throw;
+            }
         }
 
         // ----------------------------------------------------------
@@ -406,7 +430,7 @@ namespace TruthGate_Web.Services
         {
             // Strip common first folder
             var prefix = CommonFirstFolderPrefix(items.Select(t => t.Rel));
-            if (!string.IsNullOrEmpty(prefix) && !prefix.Equals("index.html", StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrEmpty(prefix) && !prefix.Equals("index.html", StringComparison.Ordinal))
             {
                 for (int i = 0; i < items.Count; i++)
                 {
@@ -417,7 +441,7 @@ namespace TruthGate_Web.Services
             }
 
             // If still no root index.html, strip X/ where X/index.html exists
-            if (!items.Any(t => t.Rel.Equals("index.html", StringComparison.OrdinalIgnoreCase)))
+            if (!items.Any(t => t.Rel.Equals("index.html", StringComparison.Ordinal)))
             {
                 var firstIx = items.Select(t => t.Rel)
                                    .FirstOrDefault(r => r.EndsWith("/index.html", StringComparison.OrdinalIgnoreCase));
@@ -454,7 +478,7 @@ namespace TruthGate_Web.Services
                 ? $"tg-{IpfsGateway.ToSafeLeaf(ed.Domain)}"
                 : ed.IpnsKeyName;
 
-            var (_, id) = await IpfsAdmin.EnsureKeyAsync(ipnsName, _http, _keys);
+            var (_, id) = await IpfsAdmin.EnsureKeyAsync(ipnsName, _http, _keys, ct);
 
             await _cfg.UpdateAsync(c =>
             {
@@ -464,9 +488,9 @@ namespace TruthGate_Web.Services
                 t.TgpFolderLeaf = ed.TgpFolderLeaf;
                 t.IpnsKeyName = ipnsName;
                 t.IpnsPeerId = id;
-            });
+            }, ct);
 
-            var armored = await IpfsAdmin.KeyExportArmoredAsync(ipnsName, passphrase, _http, _keys);
+            var armored = await IpfsAdmin.KeyExportArmoredAsync(ipnsName, passphrase, _http, _keys, ct: ct);
             var (saltB64, cipherB64) = CryptoBox.Seal(armored, passphrase);
 
             var backup = new DomainBackup(
@@ -490,17 +514,17 @@ namespace TruthGate_Web.Services
             if (string.IsNullOrWhiteSpace(passphrase)) throw new InvalidOperationException("Passphrase required.");
 
             using var sr = new StreamReader(backupJson, Encoding.UTF8, leaveOpen: true);
-            var text = await sr.ReadToEndAsync();
+            var text = await sr.ReadToEndAsync(ct);
             var b = JsonSerializer.Deserialize<DomainBackup>(text) ?? throw new InvalidOperationException("Invalid backup.");
 
             var armored = CryptoBox.Open(b.SaltB64, b.CipherB64, passphrase);
             var importName = b.IpnsKeyName;
 
-            var (name, id) = await IpfsAdmin.EnsureKeyAsync(importName, _http, _keys);
+            var (name, id) = await IpfsAdmin.EnsureKeyAsync(importName, _http, _keys, ct);
             if (!string.Equals(id, b.IpnsPeerId, StringComparison.OrdinalIgnoreCase))
             {
                 importName = importName + "-import";
-                (name, id) = await IpfsAdmin.KeyImportArmoredAsync(importName, passphrase, armored, _http, _keys);
+                (name, id) = await IpfsAdmin.KeyImportArmoredAsync(importName, passphrase, armored, _http, _keys, ct: ct);
             }
 
             await _cfg.UpdateAsync(cfg =>
@@ -534,14 +558,14 @@ namespace TruthGate_Web.Services
                     existing.IpnsKeySaltB64 = b.SaltB64;
                     existing.IpnsKeyCipherB64 = b.CipherB64;
                 }
-            });
+            }, ct);
 
             if (!string.IsNullOrWhiteSpace(b.LastPublishedCid))
             {
-                var siteTarget = IpfsGateway.NormalizeMfs($"/production/sites/{b.SiteFolderLeaf}");
-                await IpfsAdmin.FilesCpFromIpfsAsync(b.LastPublishedCid!, siteTarget, _http, _keys);
+                var siteTarget = DomainHelpers.GetSiteMfsPath(new EdgeDomain { Domain = b.Domain, SiteFolderLeaf = b.SiteFolderLeaf }, _configuration);
+                await IpfsAdmin.FilesCpFromIpfsAsync(b.LastPublishedCid!, siteTarget, _http, _keys, ct);
                 var rest = $"/api/v0/pin/add?arg={Uri.EscapeDataString(b.LastPublishedCid!)}&recursive=true";
-                using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, _http, _keys);
+                using var res = await ApiProxyEndpoints.SendProxyApiRequest(rest, _http, _keys, ct: ct);
                 res.EnsureSuccessStatusCode();
             }
 

@@ -19,7 +19,9 @@ normalize_bool() {
 
 json_setting() {
     local filter="$1" fallback="$2" value
-    value="$(jq -er "${filter} // empty" "${TRUTHGATE_KUBO_SETTINGS_PATH}" 2>/dev/null || true)"
+    # jq's // operator treats false as absent. Only missing/null fields should
+    # use defaults; explicit false and numeric zero are operator choices.
+    value="$(jq -r "(${filter}) | if . == null then empty else . end" "${TRUTHGATE_KUBO_SETTINGS_PATH}" 2>/dev/null || true)"
     [[ -n "${value}" ]] && printf '%s' "${value}" || printf '%s' "${fallback}"
 }
 

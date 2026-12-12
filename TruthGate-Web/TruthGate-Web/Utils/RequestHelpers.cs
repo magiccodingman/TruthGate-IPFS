@@ -1,17 +1,11 @@
-﻿using System.Security.Cryptography;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace TruthGate_Web.Utils
 {
     public static class RequestHelpers
     {
-        static bool LooksLikeCid(string seg)
-        {
-            if (string.IsNullOrWhiteSpace(seg)) return false;
-            // very lightweight check: CIDv0 starts with Qm, CIDv1 (base32) starts with baf...
-            return seg.StartsWith("Qm", StringComparison.Ordinal)
-                || seg.StartsWith("baf", StringComparison.OrdinalIgnoreCase);
-        }
+        static bool LooksLikeCid(string seg) => ContentIdentifier.IsCid(seg);
 
         public static string? ExtractCidFromReferer(HttpRequest req)
         {
@@ -71,15 +65,23 @@ namespace TruthGate_Web.Utils
 
         public static string CombineTarget(string prefix, string rest, HttpContext ctx)
         {
-            var q = ctx.Request.QueryString.HasValue ? ctx.Request.QueryString.Value : "";
-            return $"http://127.0.0.1:5001/{prefix}/{rest}{q}";
+            var legacyQueryCredential = TruthGate_Web.Security.ApiKeyAuthentication.Authenticate(ctx).UsesLegacyQueryKey;
+            // Use the same parsed credential decision as admission. Blank/irrelevant
+            // headers must not turn a legacy query credential into a forwarded Kubo argument.
+            var query = QueryString.Create(ctx.Request.Query.Where(pair =>
+                !pair.Key.Equals("api_key", StringComparison.OrdinalIgnoreCase) &&
+                (!legacyQueryCredential || !pair.Key.Equals("key", StringComparison.OrdinalIgnoreCase))));
+            return $"http://127.0.0.1:5001/{prefix}/{rest}{query}";
         }
 
         public static string CombineTargetHttp(string prefix, string rest, HttpContext ctx, int httpPort)
-        {
-            var q = ctx.Request.QueryString.HasValue ? ctx.Request.QueryString.Value : "";
-            return $"http://127.0.0.1:{httpPort}/{prefix}/{rest}{q}";
-        }
+            => $"http://127.0.0.1:{httpPort}/{prefix}/{rest}{ContentQuery(ctx.Request)}";
+
+        public static QueryString ContentQuery(HttpRequest request) => QueryString.Create(request.Query.Where(pair =>
+            !pair.Key.Equals("api_key", StringComparison.OrdinalIgnoreCase) &&
+            !pair.Key.Equals("key", StringComparison.OrdinalIgnoreCase) &&
+            !pair.Key.Equals("tgcid", StringComparison.OrdinalIgnoreCase) &&
+            !pair.Key.Equals("tgipns", StringComparison.OrdinalIgnoreCase)));
 
         /// <summary>
         /// If the incoming request path is missing the IPNS name, try to recover it

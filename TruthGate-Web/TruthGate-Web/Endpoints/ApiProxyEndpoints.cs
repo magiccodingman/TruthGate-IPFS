@@ -1,187 +1,83 @@
-﻿using Microsoft.Extensions.Options;
-using Microsoft.Extensions.Primitives;
 using System.Net;
-using System.Net.Http;
 using TruthGate_Web.Middleware;
 using TruthGate_Web.Models;
+using TruthGate_Web.Security;
 using TruthGate_Web.Services;
 using TruthGate_Web.Utils;
 
-namespace TruthGate_Web.Endpoints
+namespace TruthGate_Web.Endpoints;
+
+public static class ApiProxyEndpoints
 {
-    public static class ApiProxyEndpoints
+    /// <summary>
+    /// Streams an internal RPC directly to the loopback Kubo API. The caller owns content
+    /// and the returned response, and must dispose both. Cancellation covers send and reads.
+    /// </summary>
+    public static async Task<HttpResponseMessage> SendProxyApiRequest(
+        string rest, IHttpClientFactory clientFactory, IApiKeyProvider keys,
+        HttpContent? content = null, string? method = null,
+        IDictionary<string, string>? extraHeaders = null, CancellationToken ct = default)
     {
-        /// <summary>
-        /// Calls your existing IpfsGateway.Proxy just like the HTTP endpoint would,
-        /// but entirely in-process, returning an HttpResponseMessage.
-        /// </summary>
-        /// <summary>
-        /// Sends an IPFS API request through the in-process proxy.
-        /// - rest: e.g. "/api/v0/key/import?arg=myKey"
-        /// - content: optional HttpContent (MultipartFormDataContent, StringContent, etc.)
-        /// - method: defaults to POST (most IPFS endpoints accept POST)
-        /// - extraHeaders: optional additional request headers
-        /// </summary>
-        public static async Task<HttpResponseMessage> SendProxyApiRequest(
-            string rest,
-            IHttpClientFactory clientFactory,
-            IApiKeyProvider keys,
-            HttpContent? content = null,
-            string? method = null,
-            IDictionary<string, string>? extraHeaders = null,
-            CancellationToken ct = default)
+        var path = rest.TrimStart('/');
+        var command = path.Split('?', 2)[0];
+        if (!command.StartsWith("api/v0/", StringComparison.Ordinal) ||
+            !ContentIdentifier.IsSafePath(command) || rest.Contains('#') || rest.Any(char.IsControl))
+            throw new ArgumentException("An absolute Kubo /api/v0 command path is required.", nameof(rest));
+
+        using var request = new HttpRequestMessage(new HttpMethod(method ?? "POST"),
+            new Uri("http://127.0.0.1:5001/" + path)) { Content = content };
+        if (extraHeaders is not null)
+            foreach (var (name, value) in extraHeaders)
+                if (!IpfsGateway.IsHopByHopHeader(name))
+                    request.Headers.TryAddWithoutValidation(name, value);
+        try
         {
-            // ---- Prepare a fake HttpContext the proxy can read from ----
-            var context = new DefaultHttpContext();
-
-            // Method: default POST (IPFS API typically uses POST), but caller may override
-            var httpMethod = method ?? "POST";
-            context.Request.Method = httpMethod;
-            context.Request.Scheme = "http"; // adjust if your RequestHelpers cares about scheme
-
-            // Auth header your proxy expects
-            context.Request.Headers["X-API-Key"] = keys.GetCurrentKey();
-
-            // Additional caller-provided headers
-            if (extraHeaders is not null)
-            {
-                foreach (var (k, v) in extraHeaders)
-                    context.Request.Headers[k] = new StringValues(v);
-            }
-
-            // If we were given HttpContent and the method allows a body, copy it into Request.Body
-            if (content is not null && !HttpMethods.IsGet(httpMethod) && !HttpMethods.IsHead(httpMethod))
-            {
-                // Copy the content bytes into the ASP.NET Request body
-                var reqBuffer = new MemoryStream();
-                await content.CopyToAsync(reqBuffer, ct);
-                reqBuffer.Position = 0;
-                context.Request.Body = reqBuffer;
-                context.Request.ContentLength = reqBuffer.Length;
-
-                // Hoist content headers (esp. Content-Type with boundary for multipart)
-                foreach (var h in content.Headers)
-                {
-                    // "Content-Length" is handled by ContentLength above
-                    if (h.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
-                    context.Request.Headers[h.Key] = new StringValues(h.Value.ToArray());
-                }
-
-                // Some frameworks look at this property too
-                if (content.Headers.ContentType is not null)
-                    context.Request.ContentType = content.Headers.ContentType.ToString();
-            }
-
-            // ---- Run your existing proxy ----
-            var bodyStream = new MemoryStream();
-            context.Response.Body = bodyStream;
-
-            var restNormalized = rest.TrimStart('/');
-            if (restNormalized.StartsWith("api/", StringComparison.OrdinalIgnoreCase))
-                restNormalized = restNormalized.Substring(4);
-
-            var targetUri = RequestHelpers.CombineTarget("api", restNormalized, context);
-
-            // Your proxy copies request headers to the outgoing HttpRequestMessage and forwards the body stream.
-            await IpfsGateway.Proxy(context, targetUri, clientFactory);
-
-            // ---- Convert HttpContext.Response to HttpResponseMessage ----
-            bodyStream.Position = 0;
-            var response = new HttpResponseMessage((HttpStatusCode)context.Response.StatusCode)
-            {
-                Content = new StreamContent(new MemoryStream(bodyStream.ToArray()))
-            };
-
-            // Copy response headers (proxy already scrubbed hop-by-hop)
-            foreach (var kv in context.Response.Headers)
-            {
-                if (!response.Headers.TryAddWithoutValidation(kv.Key, kv.Value.ToArray()))
-                {
-                    response.Content.Headers.TryAddWithoutValidation(kv.Key, kv.Value.ToArray());
-                }
-            }
-
-            return response;
+            return await clientFactory.CreateClient("TruthGate.Kubo").SendAsync(
+                request, HttpCompletionOption.ResponseHeadersRead, ct);
         }
-
-        public static IEndpointRouteBuilder MapTruthGateApiProxyEndpoints(this IEndpointRouteBuilder app)
+        finally
         {
-            // CORS preflight first (optional, order usually doesn't matter with explicit MapMethods)
-            app.MapMethods("/api/v0/{**rest}", new[] { "OPTIONS" }, async context =>
+            // The surrounding caller's using scope owns the original streaming content.
+            request.Content = null;
+        }
+    }
+
+    public static IEndpointRouteBuilder MapTruthGateApiProxyEndpoints(this IEndpointRouteBuilder app)
+    {
+        app.MapMethods("/api/v0/{**rest}", ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"],
+            async (HttpContext context, string? rest, IHttpClientFactory clients, IRateLimiterService rate) =>
+        {
+            context.Response.Headers.CacheControl = "private, no-store";
+            if (!ManagementBoundary.IsManagementHost(context))
             {
-                context.Response.StatusCode = StatusCodes.Status204NoContent;
-                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
-                context.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS";
-                context.Response.Headers["Access-Control-Allow-Headers"] = "*";
-                await context.Response.CompleteAsync();
-            });
-
-            app.Map("/api/v0/{**rest}", async (HttpContext context, string rest,
-    IHttpClientFactory clientFactory, IApiKeyProvider internalKey,
-    IConfigService cfgSvc) =>
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
+            var auth = ApiKeyAuthentication.Authenticate(context);
+            if (!auth.IsValid)
             {
-                // 1) Pull plaintext key from header, query, or Authorization: Bearer
-                string? providedKey =
-                    context.Request.Headers["X-API-Key"].FirstOrDefault()
-                    ?? context.Request.Query["api_key"].FirstOrDefault()
-                    ?? context.Request.Query["key"].FirstOrDefault();
-
-                if (string.IsNullOrWhiteSpace(providedKey))
+                if (auth.Status == KeyValidationResult.Invalid || context.User.Identity?.IsAuthenticated != true)
                 {
-                    var auth = context.Request.Headers.Authorization.ToString();
-                    const string bearerPrefix = "Bearer ";
-                    if (!string.IsNullOrEmpty(auth) && auth.StartsWith(bearerPrefix, StringComparison.OrdinalIgnoreCase))
-                        providedKey = auth.Substring(bearerPrefix.Length).Trim();
-                }
-
-                bool keyAccepted = false;
-
-                // 2) Validate against hashed keys in config (if any) OR the in-memory rotating key
-                var cfg = cfgSvc.Get();
-                var keys = cfg.ApiKeys ?? new List<ApiKey>();
-
-                if (!string.IsNullOrWhiteSpace(providedKey))
-                {
-                    // (a) any stored hashed key that verifies
-                    if (keys.Count > 0 && keys.Any(k =>
-                        !string.IsNullOrWhiteSpace(k?.KeyHashed) &&
-                        StringHasher.VerifyHash(providedKey!, k.KeyHashed)))
-                    {
-                        keyAccepted = true;
-                    }
-                    // (b) OR the current in-memory key
-                    else if (internalKey.IsValid(providedKey))
-                    {
-                        keyAccepted = true;
-                    }
-                }
-
-                // 3) If key not accepted, allow cookie-authenticated users
-                bool isAuthed = context.User?.Identity?.IsAuthenticated ?? false;
-
-                if (!keyAccepted && !isAuthed)
-                {
+                    await rate.RecordFailureAsync(context, auth.PresentedKey, isAdminScope: true);
                     context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                    context.Response.Headers["WWW-Authenticate"] = "ApiKey realm=\"/api\"";
-                    await context.Response.CompleteAsync();
+                    context.Response.Headers.WWWAuthenticate = "ApiKey realm=\"TruthGate\"";
                     return;
                 }
-
-                // 4) Guard mapped domains
-                if (TruthGate_Web.Utils.DomainHelpers.IsMappedDomain(context))
-                {
-                    context.Response.StatusCode = StatusCodes.Status404NotFound;
-                    await context.Response.WriteAsync("Not found.");
-                    return;
-                }
-
-                // 5) Proxy onward
-                var targetUri = RequestHelpers.CombineTarget("api/v0", rest, context);
-                await IpfsGateway.Proxy(context, targetUri, clientFactory);
-            }).WithMetadata(new AdminProtectedAttribute());
-
-
-            return app;
-        }
+                // Kubo RPCs can mutate state even through legacy GET commands.
+                if (!await BrowserRequestSecurity.ValidateAsync(context, requireHeader: true)) return;
+            }
+            if (string.IsNullOrWhiteSpace(rest) || !ContentIdentifier.IsSafePath(rest))
+            {
+                context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                return;
+            }
+            await rate.RecordSuccessAsync(context, auth.IsValid ? auth.PresentedKey : null);
+            var target = RequestHelpers.CombineTarget("api/v0", rest, context);
+            var ok = await IpfsGateway.Proxy(context, target, clients, isStaticUrl: false);
+            if (ok && rest.StartsWith("files/", StringComparison.Ordinal) &&
+                !new[] { "files/stat", "files/ls", "files/read" }.Contains(rest, StringComparer.Ordinal))
+                IpfsCacheIndex.InvalidateAll();
+        }).WithMetadata(new AdminProtectedAttribute(), new ManagementEndpointAttribute());
+        return app;
     }
 }

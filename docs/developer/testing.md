@@ -74,3 +74,16 @@ ipfs cat /ipfs/<NEW_CID>/index.html
 ```
 
 This verifies more than local RPC health.
+
+## Automated regression suites
+
+Node.js 22 and the .NET 10 SDK are required. Both test projects are in the solution:
+
+```bash
+dotnet restore TruthGate-IPFS.sln
+dotnet build TruthGate-IPFS.sln --configuration Release --no-restore
+dotnet test TruthGate-IPFS.sln --configuration Release --no-build
+bash docker/tests/kubo-settings.sh
+```
+
+The suites cover cookie/API-key boundaries, streaming and gateway retries, SQLite rate-limit recovery, configuration write failures, real TLS/SNI chain handshakes, durable publication rollback/replay, IPNS retention, and generated TGP JavaScript. The application regression workflow runs all of them. See [audit remediation](audit-remediation.md) for the deployment changes and the remaining real-node acceptance matrix.

@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 
 namespace TruthGate_Web.Utils
 {
@@ -22,7 +22,7 @@ namespace TruthGate_Web.Utils
 </style>
 <script>
 (async () => {{
-  const OVERRIDE = {(overrideUrl is null ? "null" : $"'{overrideUrl.Replace("'", "\\'")}'")};
+  const OVERRIDE = {JsonSerializer.Serialize(overrideUrl)};
   const REDIRECT_DOC = 'QmRAy95PUSX58yNRLh5grYuz3x5JLwmF4UqJnBtQeqZK4u';
   const WATCHDOG_MS = 3500;
 
@@ -30,6 +30,13 @@ function hasSubdomainLocalhost(host) {{
   if (!host.endsWith('.localhost')) return false;
   const labels = host.split('.');
   return labels.length >= 2 && labels[labels.length - 1] === 'localhost';
+}}
+
+function isIpfsLikeHost(host) {{
+  const normalized = host.toLowerCase();
+  return normalized === 'localhost' || normalized.endsWith('.localhost') ||
+         normalized === '127.0.0.1' || normalized === '[::1]' ||
+         /\.(ipfs|ipns)\.dweb\.link$/.test(normalized);
 }}
 
 function ipfsDetected() {{
@@ -113,7 +120,7 @@ function ipfsDetected() {{
         const res = await fetch(url, {{ cache: 'no-store' }});
         if (!res.ok) continue;
         const m = await res.json();
-        if (m && m.current) {{
+        if (m && m.tgp === 1 && typeof m.current === 'string' && m.current.trim().length > 0) {{
           return m.current.startsWith('/ipfs/') ? m.current.slice(6) : m.current;
         }}
       }} catch (e) {{}}

@@ -1,4 +1,4 @@
-﻿
+
 Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 17
 VisualStudioVersion = 17.13.35919.96
@@ -10,6 +10,8 @@ EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Publish.CLI", "Publish.CLI\Publish.CLI.csproj", "{C2DC8E1B-ED65-401F-A823-B870495B8D82}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Test.TruthGate", "Test.TruthGate\Test.TruthGate.csproj", "{ADAAD087-3264-4DDC-AA8E-EBE9A676C25B}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TruthGate-Web.Tests", "TruthGate-Web\TruthGate-Web.Tests\TruthGate-Web.Tests.csproj", "{39588E44-AB22-4A32-A149-5D7A39818370}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -33,6 +35,10 @@ Global
 		{ADAAD087-3264-4DDC-AA8E-EBE9A676C25B}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{ADAAD087-3264-4DDC-AA8E-EBE9A676C25B}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{ADAAD087-3264-4DDC-AA8E-EBE9A676C25B}.Release|Any CPU.Build.0 = Release|Any CPU
+		{39588E44-AB22-4A32-A149-5D7A39818370}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{39588E44-AB22-4A32-A149-5D7A39818370}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{39588E44-AB22-4A32-A149-5D7A39818370}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{39588E44-AB22-4A32-A149-5D7A39818370}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

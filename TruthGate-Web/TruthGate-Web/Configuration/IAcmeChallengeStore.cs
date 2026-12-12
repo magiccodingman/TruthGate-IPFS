@@ -6,6 +6,12 @@ namespace TruthGate_Web.Configuration
     public interface IAcmeIssuer
     {
         Task<X509Certificate2?> IssueOrRenewAsync(string host, CancellationToken ct = default);
+
+        async Task<CertificateBundle?> IssueOrRenewBundleAsync(string host, CancellationToken ct = default)
+        {
+            var certificate = await IssueOrRenewAsync(host, ct).ConfigureAwait(false);
+            return certificate is null ? null : new CertificateBundle(certificate);
+        }
     }
 
     public interface IAcmeChallengeStore

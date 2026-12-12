@@ -11,26 +11,17 @@ Username: admin
 Password: a unique generated value
 ```
 
-Retrieve it from logs:
+Retrieve it from the mode-0600 state file in a private operator terminal before rotating the account:
 
 ```bash
-docker compose logs truthgate
+docker compose exec -T truthgate cat /data/truthgate/state/bootstrap-admin-password
 ```
 
-Look for:
+The application persists the password hash before serving requests. The protected file survives a restart. After you change the password, the application removes the file.
 
-```text
-First-run administrator account: admin
-First-run administrator password: ...
-```
+For a standalone process or an existing configuration with no portal accounts, set `TRUTHGATE_BOOTSTRAP_ADMIN_PASSWORD` to a unique secret for one startup, then remove it from the process environment or Compose secret injection after the account is persisted. An existing configuration with other accounts retains them even if it has no account named `admin`. The historical shared bootstrap hash is removed at startup.
 
-The password is also retained temporarily at:
-
-```text
-data/truthgate/state/bootstrap-admin-password
-```
-
-That file uses restrictive permissions and is removed after the persistent TruthGate configuration exists.
+For recovery when every configured password is lost, stop the appliance, back up the protected config and remove the unusable accounts from the offline config. Supply the one-time bootstrap secret at the next start, sign in and rotate it. Keep the config and backup restricted throughout recovery.
 
 ## Open the portal
 

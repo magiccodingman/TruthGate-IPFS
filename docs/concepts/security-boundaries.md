@@ -18,11 +18,11 @@ In the standard deployment:
 
 ### Browser session
 
-Users sign in through the management portal. Session cookies protect interactive management behavior.
+Users sign in through the management portal. Host-only, Secure, HttpOnly session cookies protect interactive management behavior. Cookie-authenticated mutations require a same-origin browser request and an antiforgery token. Deleting an account or changing its password invalidates existing tickets; interactive circuits revalidate every 30 seconds. All current accounts are administrators.
 
 ### API key
 
-Integrations can use scoped or supported API credentials. Keys are shown once and stored as hashes.
+API keys authorize node administration, including the Kubo RPC proxy. Per-domain scopes and user roles are not implemented. Keys are shown once and stored as hashes. A valid explicit key does not require a browser antiforgery token; an explicitly invalid key cannot fall back to an existing browser session.
 
 ### Anonymous metadata
 
@@ -30,7 +30,13 @@ Selected domain metadata is public by design. It should not expose secrets.
 
 ### Mapped site traffic
 
-A public website is not expected to require an operator login merely to read published files. The domain-routing path is separate from the management portal.
+A public website is not expected to require an operator login merely to read published files. The domain-routing path uses the actual request host and is separate from the management portal. Host emulation through query parameters or development headers is not supported. Authentication, administrative RPC, and Blazor circuit paths are unavailable on mapped content hosts.
+
+## Separate content origins
+
+Executable content from arbitrary CIDs and IPNS names must not share the management browser origin. Configure an independent HTTPS gateway using `Gateway:ContentGatewayOrigin` (environment variable `Gateway__ContentGatewayOrigin`), for example `https://content.example.net`. It must use a different hostname and serve the standard `/ipfs/` and `/ipns/` paths. This setting does not start another gateway listener or make a mapped site into a raw gateway.
+
+Authenticated requests for arbitrary raw content redirect to that origin. No management cookies, API-key query fields, or referrer are forwarded. Without a configured content origin these requests return `409`; mapped published sites keep working. `Gateway:ManagementHosts` optionally restricts management to exact hostnames. Secure cookie names changed, so existing operators must sign in again after upgrading.
 
 ## Native WebUI
 

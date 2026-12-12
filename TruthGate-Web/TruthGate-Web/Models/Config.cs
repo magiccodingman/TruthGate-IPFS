@@ -1,10 +1,7 @@
-using TruthGate_Web.Utils;
-
 namespace TruthGate_Web.Models
 {
     public class Config
     {
-        public const string DefaultAdminHash = "/EUxvODjrpkTKnal6nVEAh2m+52H4OgXGEBLcE3xilcgZ8gbeE5ay/CfzYr9PCJ0";
         public const string BootstrapAdminPasswordEnvironmentVariable = "TRUTHGATE_BOOTSTRAP_ADMIN_PASSWORD";
 
         private List<UserAccount>? _users;
@@ -26,17 +23,6 @@ namespace TruthGate_Web.Models
                     u.PasswordHashed = (u.PasswordHashed ?? string.Empty).Trim();
                 }
 
-                // Ensure an admin exists (case-insensitive; after normalization, direct compare)
-                bool hasAdmin = _users.Any(u => u.UserName == "admin");
-                if (!hasAdmin)
-                {
-                    _users.Add(new UserAccount
-                    {
-                        UserName = "admin",
-                        PasswordHashed = CreateInitialAdminHash()
-                    });
-                }
-
                 return _users;
             }
             set
@@ -46,13 +32,7 @@ namespace TruthGate_Web.Models
             }
         }
 
-        private static string CreateInitialAdminHash()
-        {
-            var bootstrapPassword = Environment.GetEnvironmentVariable(BootstrapAdminPasswordEnvironmentVariable);
-            return string.IsNullOrWhiteSpace(bootstrapPassword)
-                ? DefaultAdminHash
-                : StringHasher.HashString(bootstrapPassword);
-        }
+
     }
 
     public class IpnsWildCardSubDomain
@@ -92,6 +72,7 @@ namespace TruthGate_Web.Models
     {
         public string UserName { get; set; }
         public string PasswordHashed { get; set; }
+        public string SecurityStamp { get; set; } = Guid.NewGuid().ToString("N");
     }
 
     public class IpnsKey

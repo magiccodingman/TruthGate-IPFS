@@ -1,4 +1,4 @@
-﻿namespace TruthGate_Web.Models
+namespace TruthGate_Web.Models
 {
     public sealed class NonDisposingStream : Stream
     {
@@ -20,6 +20,14 @@
         // .NET modern APIs often use the Memory<byte> overloads; forward them:
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => _inner.ReadAsync(buffer, ct);
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) => _inner.WriteAsync(buffer, ct);
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct)
+            => _inner.ReadAsync(buffer, offset, count, ct);
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct)
+            => _inner.WriteAsync(buffer, offset, count, ct);
+        public override Task FlushAsync(CancellationToken ct) => _inner.FlushAsync(ct);
+        public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken ct)
+            => _inner.CopyToAsync(destination, bufferSize, ct);
 
         // CRITICAL: do not close the inner stream
         protected override void Dispose(bool disposing) { /* no-op on purpose */ }

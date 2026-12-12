@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using System.Security.Cryptography.Pkcs;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Certes;
@@ -34,6 +33,11 @@ namespace TruthGate_Web.Configuration
         }
 
         public async Task<X509Certificate2?> IssueOrRenewAsync(
+            string host,
+            CancellationToken ct = default)
+            => (await IssueOrRenewBundleAsync(host, ct).ConfigureAwait(false))?.Certificate;
+
+        public async Task<CertificateBundle?> IssueOrRenewBundleAsync(
             string host,
             CancellationToken ct = default)
         {
@@ -165,55 +169,14 @@ namespace TruthGate_Web.Configuration
                         $"(status={orderResource.Status}).");
                 }
 
+                ct.ThrowIfCancellationRequested();
                 var chain = await order.Download().ConfigureAwait(false);
-                var (leafDer, issuersDer) = ExtractDerFromChain(chain);
-
-                using var leafPublic = X509CertificateLoader.LoadCertificate(leafDer);
-                using var ecdsa = ECDsa.Create();
-                ecdsa.ImportPkcs8PrivateKey(certificateKey.ToDer(), out _);
-                using var leafWithKey = leafPublic.CopyWithPrivateKey(ecdsa);
-
-                var pfxBuilder = new Pkcs12Builder();
-
-                var leafBag = new Pkcs12SafeContents();
-                leafBag.AddCertificate(leafWithKey);
-                leafBag.AddShroudedKey(
-                    ecdsa,
-                    password: string.Empty,
-                    new PbeParameters(
-                        PbeEncryptionAlgorithm.Aes256Cbc,
-                        HashAlgorithmName.SHA256,
-                        100_000));
-                pfxBuilder.AddSafeContentsUnencrypted(leafBag);
-
-                if (issuersDer.Count > 0)
-                {
-                    var issuerBag = new Pkcs12SafeContents();
-                    foreach (var der in issuersDer)
-                    {
-                        using var issuer = X509CertificateLoader.LoadCertificate(der);
-                        issuerBag.AddCertificate(issuer);
-                    }
-
-                    pfxBuilder.AddSafeContentsUnencrypted(issuerBag);
-                }
-
-                pfxBuilder.SealWithMac(
-                    string.Empty,
-                    HashAlgorithmName.SHA256,
-                    100_000);
-
-                var pfxBytes = pfxBuilder.Encode();
-
+                ct.ThrowIfCancellationRequested();
+                var bundle = BuildCertificateBundle(chain, certificateKey);
                 _logger.LogInformation(
-                    "ACME[{Dir}] issued PFX for {Host} (len={Len})",
-                    Label,
-                    host,
-                    pfxBytes.Length);
-
-                return X509CertificateLoader.LoadPkcs12(
-                    pfxBytes,
-                    ReadOnlySpan<char>.Empty);
+                    "ACME[{Dir}] issued certificate for {Host} with {IssuerCount} issuer certificate(s)",
+                    Label, host, bundle.Issuers.Count);
+                return bundle;
             }
             catch (Exception ex)
             {
@@ -403,63 +366,30 @@ namespace TruthGate_Web.Configuration
             }
         }
 
-        private static (byte[] LeafDer, List<byte[]> IssuersDer)
-            ExtractDerFromChain(object certificateChain)
+        // Certes 3.x exposes the downloaded issuer chain through Issuers. Use
+        // that typed API instead of reflection or exporting a leaf-only object.
+        public static CertificateBundle BuildCertificateBundle(CertificateChain chain, IKey certificateKey)
         {
-            var type = certificateChain.GetType();
-
-            var leafObject =
-                type.GetProperty("Certificate")?.GetValue(certificateChain) ??
-                type.GetProperty("Leaf")?.GetValue(certificateChain) ??
-                throw new InvalidOperationException("CertificateChain leaf not found.");
-
-            var toDer = leafObject.GetType().GetMethod("ToDer") ??
-                        throw new InvalidOperationException("Leaf.ToDer() not found.");
-
-            var leafDer = (byte[])toDer.Invoke(
-                leafObject,
-                Array.Empty<object>())!;
-
-            var issuerPropertyNames = new[]
+            ArgumentNullException.ThrowIfNull(chain);
+            ArgumentNullException.ThrowIfNull(certificateKey);
+            using var leafPublic = X509CertificateLoader.LoadCertificate(chain.Certificate.ToDer());
+            using var ecdsa = ECDsa.Create();
+            ecdsa.ImportPkcs8PrivateKey(certificateKey.ToDer(), out _);
+            var leafWithKey = leafPublic.CopyWithPrivateKey(ecdsa);
+            var issuers = new List<X509Certificate2>();
+            try
             {
-                "Chain",
-                "IssuerChain",
-                "IssuerCertificates",
-                "Certificates"
-            };
-
-            var issuersDer = new List<byte[]>();
-
-            foreach (var propertyName in issuerPropertyNames)
-            {
-                var property = type.GetProperty(propertyName);
-                if (property?.GetValue(certificateChain) is not
-                    System.Collections.IEnumerable collection)
-                {
-                    continue;
-                }
-
-                foreach (var item in collection)
-                {
-                    if (item is null)
-                        continue;
-
-                    var method = item.GetType().GetMethod("ToDer");
-                    if (method is null)
-                        continue;
-
-                    var der = (byte[])method.Invoke(
-                        item,
-                        Array.Empty<object>())!;
-
-                    if (!der.AsSpan().SequenceEqual(leafDer))
-                        issuersDer.Add(der);
-                }
-
-                break;
+                foreach (var issuer in chain.Issuers)
+                    issuers.Add(X509CertificateLoader.LoadCertificate(issuer.ToDer()));
+                return new CertificateBundle(leafWithKey, issuers);
             }
-
-            return (leafDer, issuersDer);
+            catch
+            {
+                leafWithKey.Dispose();
+                foreach (var issuer in issuers)
+                    issuer.Dispose();
+                throw;
+            }
         }
     }
 }
