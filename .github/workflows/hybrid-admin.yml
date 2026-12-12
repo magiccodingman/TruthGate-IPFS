@@ -1,0 +1,24 @@
+name: Hybrid admin TLS pilot
+
+on:
+  pull_request:
+    paths:
+      - "compose.yaml"
+      - "compose.hybrid-admin.yaml"
+      - "docker/hybrid-admin/**"
+      - "docker/tests/hybrid-admin.sh"
+      - ".github/workflows/hybrid-admin.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  tls:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify TLS negotiation and trust in an isolated namespace
+        run: bash docker/tests/hybrid-admin.sh
