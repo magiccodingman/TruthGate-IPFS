@@ -180,6 +180,83 @@ public sealed class PublicationRecoveryTests
     }
 
     [Fact]
+    public async Task ReplayPinFailureCannotReleaseDomainWithSplitMappings()
+    {
+        using var fixture = new Fixture();
+        fixture.Kubo.Put(fixture.Site + "/index.html", "old site");
+        fixture.Kubo.Put(fixture.Pointer + "/tgp.json", "old pointer");
+        fixture.Kubo.Put(fixture.Stage + "/index.html", "new site");
+        var stagedPointer = fixture.Stage + "-pointer";
+        fixture.Kubo.Put(stagedPointer + "/tgp.json", "new pointer");
+        var secondStage = fixture.Stage + "-second";
+        fixture.Kubo.Put(secondStage + "/index.html", "later site");
+        var original = await fixture.Store().CreateAsync(fixture.Job);
+        var record = original with
+        {
+            State = PublishJobState.Running, Attempts = 1, Prepared = true,
+            SiteTarget = fixture.Site, TgpTarget = fixture.Pointer,
+            SiteCid = fixture.Kubo.Hash(fixture.Stage), TgpCid = fixture.Kubo.Hash(stagedPointer),
+            PreviousSiteCid = fixture.Kubo.Hash(fixture.Site), PreviousTgpCid = fixture.Kubo.Hash(fixture.Pointer),
+            KeyName = "known-key", PeerId = "known-peer"
+        };
+        await fixture.Store().SaveAsync(record);
+        fixture.Kubo.Remove(fixture.Site);
+        fixture.Kubo.Mount(record.SiteCid!, fixture.Site);
+        var queue = fixture.Queue();
+        var second = await queue.EnqueueAsync(fixture.Job with { StagingRoot = secondStage });
+
+        fixture.Kubo.Fail = request => request.Command is "/api/v0/pin/add" or "/api/v0/files/cp" ? "temporarily unavailable" : null;
+        await queue.RecoverInterruptedAsync(CancellationToken.None);
+        await queue.ProcessAvailableOnceAsync(CancellationToken.None);
+
+        Assert.Equal(PublishJobState.RecoveryRequired, (await queue.GetStatusAsync(original.JobId))!.State);
+        Assert.Contains(fixture.Stage, fixture.Kubo.Directories);
+        Assert.Equal(PublishJobState.Queued, (await queue.GetStatusAsync(second))!.State);
+        Assert.Empty(fixture.Kubo.Published);
+
+        fixture.Kubo.Fail = null;
+        await queue.RetryAsync(original.JobId);
+        await queue.ProcessAvailableOnceAsync(CancellationToken.None);
+        Assert.Equal(PublishJobState.Succeeded, (await queue.GetStatusAsync(original.JobId))!.State);
+        Assert.Equal(PublishJobState.Succeeded, (await queue.GetStatusAsync(second))!.State);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"Hash\":\"\"}")]
+    public async Task MalformedSuccessfulStatCannotRecordAbsentPreviousMapping(string body)
+    {
+        using var fixture = new Fixture();
+        fixture.Kubo.Put(fixture.Site + "/index.html", "old site");
+        fixture.Kubo.Put(fixture.Stage + "/index.html", "new site");
+        var old = fixture.Kubo.Hash(fixture.Site);
+        fixture.Kubo.Respond = request => request.Command == "/api/v0/files/stat" && request.Args[0] == fixture.Site
+            ? new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(body) }
+            : null;
+        var queue = fixture.Queue();
+        var jobId = await queue.EnqueueAsync(fixture.Job);
+        await queue.ProcessAvailableOnceAsync(CancellationToken.None);
+        Assert.Equal(PublishJobState.Failed, (await queue.GetStatusAsync(jobId))!.State);
+        Assert.False((await fixture.Store().GetAsync(jobId))!.Prepared);
+        Assert.Equal(old, fixture.Kubo.Hash(fixture.Site));
+        Assert.Empty(fixture.Kubo.Published);
+    }
+
+    [Fact]
+    public async Task IdleJournalIndexNoticesNewJobsWithoutAChannelWake()
+    {
+        using var fixture = new Fixture();
+        var store = fixture.Store();
+        Assert.False(await store.HasQueuedAsync());
+        var record = await store.CreateAsync(fixture.Job);
+        Assert.True(await store.HasQueuedAsync());
+        await store.SaveAsync(record with { State = PublishJobState.Running });
+        Assert.False(await store.HasQueuedAsync());
+        await store.SaveAsync(record);
+        Assert.True(await fixture.Store().HasQueuedAsync());
+    }
+
+    [Fact]
     public async Task SuccessfulPublicationInvalidatesPreviouslyCachedSiteCid()
     {
         using var fixture = new Fixture();

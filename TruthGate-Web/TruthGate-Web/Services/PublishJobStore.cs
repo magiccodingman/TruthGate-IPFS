@@ -19,12 +19,18 @@ public interface IPublishJobStore
     Task<PublishJobRecord?> GetAsync(string jobId, CancellationToken ct = default);
     Task<IReadOnlyList<PublishJobRecord>> ListAsync(CancellationToken ct = default);
     Task SaveAsync(PublishJobRecord record, CancellationToken ct = default);
+
+    async Task<bool> HasQueuedAsync(CancellationToken ct = default)
+        => (await ListAsync(ct)).Any(record => record.State == PublishJobState.Queued);
 }
 
 /// <summary>One atomically replaced journal per job, stored on the application's persistent volume.</summary>
 public sealed class FilePublishJobStore(IConfigService config, IOptions<PublishQueueOptions> options) : IPublishJobStore
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
+    // The single appliance process owns the journal directory. Initialize from disk
+    // on startup, and update after commit even when the channel wake is missed.
+    private bool? _hasQueued;
     private readonly JsonSerializerOptions _json = new() { WriteIndented = true };
     private PublishQueueOptions Settings => options.Value;
     private string DirectoryPath
@@ -76,6 +82,13 @@ public sealed class FilePublishJobStore(IConfigService config, IOptions<PublishQ
         finally { _gate.Release(); }
     }
 
+    public async Task<bool> HasQueuedAsync(CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try { return _hasQueued ??= (await ReadAllAsync(ct)).Any(r => r.State == PublishJobState.Queued); }
+        finally { _gate.Release(); }
+    }
+
     public async Task SaveAsync(PublishJobRecord record, CancellationToken ct = default)
     {
         await _gate.WaitAsync(ct);
@@ -95,6 +108,7 @@ public sealed class FilePublishJobStore(IConfigService config, IOptions<PublishQ
             var record = await ReadAsync(file, ct);
             if (record is not null) records.Add(record);
         }
+        _hasQueued = records.Any(r => r.State == PublishJobState.Queued);
         return records;
     }
 
@@ -141,6 +155,8 @@ public sealed class FilePublishJobStore(IConfigService config, IOptions<PublishQ
                 stream.Flush(flushToDisk: true);
             }
             File.Move(temporary, path, overwrite: true);
+            if (record.State == PublishJobState.Queued) _hasQueued = true;
+            else if (_hasQueued == true) _hasQueued = null;
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }

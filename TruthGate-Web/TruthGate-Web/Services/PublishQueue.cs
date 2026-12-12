@@ -90,7 +90,8 @@ public sealed class PublishQueue : BackgroundService, IPublishQueue, IPublishRun
         {
             try
             {
-                await ProcessAvailableOnceAsync(stoppingToken);
+                if (await _store.HasQueuedAsync(stoppingToken))
+                    await ProcessAvailableOnceAsync(stoppingToken);
                 if (DateTimeOffset.UtcNow - _lastSweep > TimeSpan.FromMinutes(10))
                 {
                     await CleanupStagingAsync(stoppingToken);
@@ -103,10 +104,12 @@ public sealed class PublishQueue : BackgroundService, IPublishQueue, IPublishRun
             // Periodic polling also recovers a lost wake-up after the record was committed to disk.
             try
             {
-                await _wake.Reader.WaitToReadAsync(stoppingToken).AsTask().WaitAsync(TimeSpan.FromSeconds(15), stoppingToken);
+                using var poll = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                poll.CancelAfter(TimeSpan.FromSeconds(15));
+                try { await _wake.Reader.ReadAsync(poll.Token); }
+                catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested) { }
                 while (_wake.Reader.TryRead(out _)) { }
             }
-            catch (TimeoutException) { }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
         }
     }
@@ -132,7 +135,9 @@ public sealed class PublishQueue : BackgroundService, IPublishQueue, IPublishRun
         if (initial.State != PublishJobState.Queued) return initial;
         var record = initial with { State = PublishJobState.Running, Attempts = initial.Attempts + 1, Error = null };
         await _store.SaveAsync(record, ct);
-        var promotionStarted = false;
+        // A prepared journal from an earlier attempt may already have changed one mapping.
+        var promotionStarted = initial.Prepared && initial.Attempts > 0;
+        var canRestoreMappings = false;
         try
         {
             ValidateJob(record.Job);
@@ -140,6 +145,8 @@ public sealed class PublishQueue : BackgroundService, IPublishQueue, IPublishRun
             if (!record.Prepared) record = await PrepareAsync(record, domain, ct);
             else if (DomainHelpers.GetSiteMfsPath(domain, _configuration) != record.SiteTarget)
                 throw new InvalidOperationException("The domain storage mapping changed while this publication was pending.");
+
+            canRestoreMappings = true;
 
             // Preserve both the new and previous immutable roots before changing their mutable MFS names.
             foreach (var cid in new[] { record.SiteCid, record.TgpCid, record.PreviousSiteCid, record.PreviousTgpCid }
@@ -184,14 +191,15 @@ public sealed class PublishQueue : BackgroundService, IPublishQueue, IPublishRun
         catch (Exception ex)
         {
             _log.LogError(ex, "Publish {JobId} for {Domain} failed", record.JobId, record.Job.Domain);
-            var restored = !record.PublishAttempted;
-            if (promotionStarted && record.Prepared && !record.PublishAttempted)
+            var restored = !promotionStarted && !record.PublishAttempted;
+            if (canRestoreMappings && promotionStarted && record.Prepared && !record.PublishAttempted)
             {
                 using var recovery = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                 try
                 {
                     await ReplaceMappingAsync(record.SiteTarget!, record.PreviousSiteCid, recovery.Token);
                     await ReplaceMappingAsync(record.TgpTarget!, record.PreviousTgpCid, recovery.Token);
+                    restored = true;
                 }
                 catch (Exception rollbackError)
                 {
