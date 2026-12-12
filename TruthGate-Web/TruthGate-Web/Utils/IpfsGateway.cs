@@ -585,10 +585,12 @@ namespace TruthGate_Web.Utils
                     header.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
                     IsHopByHopHeader(header.Key) || connectionHeaders.Contains(header.Key) || IsCredentialHeader(header.Key)) continue;
                 if (!forwardConditionals && (header.Key.StartsWith("If-", StringComparison.OrdinalIgnoreCase) ||
-                    header.Key.Equals("Range", StringComparison.OrdinalIgnoreCase))) continue;
+                    header.Key.Equals("Range", StringComparison.OrdinalIgnoreCase) ||
+                    header.Key.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase))) continue;
                 if (!request.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray()))
                     request.Content?.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray());
             }
+            if (!forwardConditionals) request.Headers.AcceptEncoding.ParseAdd("identity");
             return await clientFactory.CreateClient("TruthGate.Gateway").SendAsync(
                 request, HttpCompletionOption.ResponseHeadersRead, context.RequestAborted);
         }
@@ -671,7 +673,7 @@ namespace TruthGate_Web.Utils
 
             if (rewrite)
             {
-                var html = await response.Content.ReadAsStringAsync(context.RequestAborted);
+                var html = await ReadRewrittenHtmlAsync(response.Content, context.RequestAborted);
                 html = System.Text.RegularExpressions.Regex.Replace(html, "<base\\b[^>]*>", "",
                     System.Text.RegularExpressions.RegexOptions.IgnoreCase);
                 html = RewriteRootRelativeAttributes(html, basePrefix!);
@@ -695,6 +697,30 @@ namespace TruthGate_Web.Utils
             }
             await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
             return ok;
+        }
+
+        private static async Task<string> ReadRewrittenHtmlAsync(HttpContent content, CancellationToken ct)
+        {
+            await using var upstream = await content.ReadAsStreamAsync(ct);
+            Stream decoded = upstream;
+            try
+            {
+                foreach (var encoding in content.Headers.ContentEncoding.Reverse())
+                {
+                    decoded = encoding.ToLowerInvariant() switch
+                    {
+                        "identity" => decoded,
+                        "gzip" => new System.IO.Compression.GZipStream(decoded, System.IO.Compression.CompressionMode.Decompress),
+                        "br" => new System.IO.Compression.BrotliStream(decoded, System.IO.Compression.CompressionMode.Decompress),
+                        "deflate" => new System.IO.Compression.ZLibStream(decoded, System.IO.Compression.CompressionMode.Decompress),
+                        _ => throw new InvalidDataException("The upstream HTML used an unsupported content encoding.")
+                    };
+                }
+                using var body = new StreamContent(decoded);
+                body.Headers.ContentType = content.Headers.ContentType;
+                return await body.ReadAsStringAsync(ct);
+            }
+            finally { if (decoded != upstream) await decoded.DisposeAsync(); }
         }
 
         // --- Small HTML helpers (no external deps) ---

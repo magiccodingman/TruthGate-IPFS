@@ -227,6 +227,107 @@ public sealed class GatewayRegressionTests
     }
 
     [Fact]
+    public async Task OrdinaryMappedMissKeepsImmutablePathAndPinEntries()
+    {
+        var stats = 0;
+        var pins = 0;
+        var pathChecks = 0;
+        var listings = 0;
+        var clients = new Clients((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("files/stat"))
+            {
+                stats++;
+                return Reply(200, "{\"Hash\":\"" + Cid + "\"}", "application/json");
+            }
+            if (path.EndsWith("pin/ls")) { pins++; return Reply(200); }
+            if (request.Method == HttpMethod.Head) { pathChecks++; return Reply(404); }
+            if (path.EndsWith("/ls")) { listings++; return Reply(200, "{\"Objects\":[]}", "application/json"); }
+            throw new InvalidOperationException("Unexpected content fetch");
+        });
+        await using var host = await Host.Start(clients, mapped: true);
+        for (var i = 0; i < 3; i++)
+            Assert.Equal(HttpStatusCode.NotFound, (await host.Client.GetAsync("https://site.example/missing.js")).StatusCode);
+        Assert.Equal(4, stats); // initial resolution and one mutable-root check per miss
+        Assert.Equal(1, pins);
+        Assert.Equal(1, pathChecks);
+        Assert.Equal(1, listings);
+    }
+
+    [Fact]
+    public async Task RealRelayHandlersPreserveEncodedRepresentationsAndDoNotPoolCookies()
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var upstream = builder.Build();
+        byte[] gzip;
+        using (var sink = new MemoryStream())
+        {
+            using (var encoder = new System.IO.Compression.GZipStream(sink, System.IO.Compression.CompressionMode.Compress, leaveOpen: true))
+                encoder.Write("<html><head></head><body>fixture</body></html>"u8);
+            gzip = sink.ToArray();
+        }
+        upstream.MapMethods("/{**rest}", ["GET", "HEAD"], async context =>
+        {
+            Assert.False(context.Request.Headers.ContainsKey("Cookie"));
+            context.Response.Headers.SetCookie = "origin=one; Path=/";
+            if (context.Request.Path == "/cookie") return;
+            if (context.Request.Path == "/rewrite") Assert.Equal("identity", context.Request.Headers.AcceptEncoding.ToString());
+            context.Response.Headers.ContentEncoding = "gzip";
+            context.Response.Headers.ETag = "\"encoded-fixture\"";
+            context.Response.Headers["Content-Digest"] = "sha-256=:Zml4dHVyZQ==:";
+            context.Response.ContentType = "text/html";
+            var body = gzip.AsMemory();
+            if (context.Request.Headers.ContainsKey("Range"))
+            {
+                context.Response.StatusCode = 206;
+                context.Response.Headers.ContentRange = $"bytes 0-7/{gzip.Length}";
+                body = body[..8];
+            }
+            context.Response.ContentLength = body.Length;
+            if (!HttpMethods.IsHead(context.Request.Method)) await context.Response.Body.WriteAsync(body);
+        });
+        await upstream.StartAsync();
+        var address = upstream.Urls.Single();
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddTruthGateCore(new ConfigurationBuilder().Build());
+        await using var provider = services.BuildServiceProvider();
+        var factory = provider.GetRequiredService<IHttpClientFactory>();
+
+        foreach (var method in new[] { "GET", "HEAD", "RANGE" })
+        {
+            var context = Context(method == "HEAD" ? "HEAD" : "GET");
+            context.Request.Headers.AcceptEncoding = "gzip";
+            if (method == "RANGE") context.Request.Headers.Range = "bytes=0-7";
+            await IpfsGateway.Proxy(context, address + "/encoded", factory);
+            Assert.Equal(method == "RANGE" ? 206 : 200, context.Response.StatusCode);
+            Assert.Equal("gzip", context.Response.Headers.ContentEncoding.ToString());
+            Assert.Equal("\"encoded-fixture\"", context.Response.Headers.ETag.ToString());
+            Assert.Equal("sha-256=:Zml4dHVyZQ==:", context.Response.Headers["Content-Digest"].ToString());
+            Assert.False(context.Response.Headers.ContainsKey("Set-Cookie"));
+            var expected = method == "RANGE" ? gzip[..8] : method == "HEAD" ? [] : gzip;
+            Assert.Equal(expected, ((MemoryStream)context.Response.Body).ToArray());
+            if (method == "RANGE") Assert.Equal($"bytes 0-7/{gzip.Length}", context.Response.Headers.ContentRange.ToString());
+        }
+
+        var rewrite = Context();
+        rewrite.Request.Headers.AcceptEncoding = "gzip";
+        await IpfsGateway.Proxy(rewrite, address + "/rewrite", factory, rewriteIndexForCid: true, basePrefix: "/ipfs/" + Cid + "/");
+        Assert.Contains("<body>fixture</body>", Encoding.UTF8.GetString(((MemoryStream)rewrite.Response.Body).ToArray()));
+        Assert.False(rewrite.Response.Headers.ContainsKey("Content-Encoding"));
+        Assert.False(rewrite.Response.Headers.ContainsKey("ETag"));
+        Assert.False(rewrite.Response.Headers.ContainsKey("Content-Digest"));
+
+        using var kubo = factory.CreateClient("TruthGate.Kubo");
+        using var first = await kubo.GetAsync(address + "/cookie");
+        using var second = await kubo.GetAsync(address + "/cookie");
+        first.EnsureSuccessStatusCode();
+        second.EnsureSuccessStatusCode();
+    }
+
+    [Fact]
     public async Task MappedDirectoryRedirectStaysAtSiteRoot_AndTrailingSlashDoesNotLoop()
     {
         var clients = new Clients((request, _) =>
@@ -428,8 +529,7 @@ public sealed class GatewayRegressionTests
             builder.Services.AddSingleton(System.Reflection.DispatchProxy.Create<IRateLimiterService, NoopRate>());
             builder.Services.AddSingleton<IHttpClientFactory>(clients);
             var app = builder.Build();
-            app.UseRouting(); app.UseCors(); app.UseAuthentication(); app.UseApiKeyAuthentication();
-            app.UseManagementBoundary(); app.UseDomainGateway(); app.UseAuthorization(); app.UseAntiforgery(); app.UseNonMappedDomainAuthGuard();
+            app.UseRouting(); app.UseCors(); app.UseAuthentication();             app.UseManagementBoundary(); app.UseDomainGateway(); app.UseAuthorization(); app.UseAntiforgery(); app.UseNonMappedDomainAuthGuard();
             app.MapGet("/login", (HttpContext ctx, IAntiforgery af) => Results.Json(new { token = af.GetAndStoreTokens(ctx).RequestToken })).AllowAnonymous();
             app.MapGet("/private", () => Results.Ok()).RequireAuthorization();
             app.MapTruthGateAuthEndpoints(); app.MapTruthGateApiProxyEndpoints(); app.MapTruthGateIpfsEndpoints();
