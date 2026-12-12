@@ -16,9 +16,15 @@ docker compose -f compose.yaml -f compose.hybrid-admin.yaml up -d
 
 The HAProxy service shares the appliance network namespace and uses verified TLS to Kestrel at `127.0.0.1:443`. It checks the request Host and SNI against the configured pilot name, replaces proxy identity headers, and keeps the original Host and port for browser origin checks. Keep Kestrel's trusted forwarded-header boundary and avoid introducing unrelated listeners in that namespace. HAProxy terminates both connections and can read their contents. Same-appliance Kubo RPC and gateway traffic, public gateways, IPNS signatures, and volume encryption remain outside this pilot.
 
+## Appliance restart
+
+The pilot uses the same Docker `unless-stopped` policy as the appliance. Docker can restore a previously running pilot after an engine restart. An intentionally stopped pilot stays stopped. Compose waits for appliance health at initial start and restarts the dependent pilot during explicit Compose-managed dependency updates. Engine restarts use Docker's shared-network dependency ordering and do not rerun Compose's health gate. While Kestrel starts, the pilot can return 503. After engine maintenance, check both endpoints with verified TLS. If the shared namespace did not become available at engine startup, reapply the overlay once TruthGate is healthy.
+
+[Docker restart policies](https://docs.docker.com/engine/containers/start-containers-automatically/) · [Compose dependency behavior](https://docs.docker.com/compose/how-tos/startup-order/)
+
 ## Verify and roll back
 
-Run `bash docker/tests/hybrid-admin.sh` with Docker, Compose, OpenSSL and jq. It uses a disposable root CA and a Docker namespace without network interfaces other than loopback. The CI check runs on AMD64 and ARM64. The official HAProxy image is pinned by multi-platform digest and uses OpenSSL 3.5. The .NET 10 Resolute image also ships OpenSSL 3.5 in the inspected AMD64 build. Library support and configured preference do not establish what a client negotiated.
+Run `bash docker/tests/hybrid-admin.sh` with Docker, Compose, OpenSSL and jq. It uses a disposable root CA and a Docker namespace without network interfaces other than loopback. The CI check verifies trusted origin readiness before testing name rejection, verifies recovery with the correct certificate, and forces a proxy process exit to check Docker auto-restart. It runs on AMD64 and ARM64. The official HAProxy image is pinned by multi-platform digest and uses OpenSSL 3.5. The .NET 10 Resolute image also ships OpenSSL 3.5 in the inspected AMD64 build. Library support and configured preference do not establish what a client negotiated.
 
 For the actual pilot, use an OpenSSL 3.5+ client and supply the trust roots explicitly if using a fixture CA.
 

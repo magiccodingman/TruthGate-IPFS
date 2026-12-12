@@ -22,10 +22,16 @@ fi
 export TRUTHGATE_PILOT_HOST=admin.fixture.test
 export TRUTHGATE_PILOT_CERT_DIR=$fixture
 compose=(docker compose -f compose.yaml -f compose.hybrid-admin.yaml)
-image=$("${compose[@]}" config --format json | jq -er '.services["hybrid-admin"].image')
-"${compose[@]}" config --format json | jq -e '
-    [.services.truthgate.ports[] | select(.target == 8443 and .host_ip == "127.0.0.1")] | length == 1
-' >/dev/null
+model=$("${compose[@]}" config --format json)
+image=$(jq -er '.services["hybrid-admin"].image' <<< "$model")
+restart=$(jq -er '.services["hybrid-admin"].restart' <<< "$model")
+jq -e '
+    .services as $services
+    | $services["hybrid-admin"].restart == "unless-stopped"
+      and $services["hybrid-admin"].restart == $services.truthgate.restart
+      and $services["hybrid-admin"].depends_on.truthgate.restart
+      and ([$services.truthgate.ports[] | select(.target == 8443 and .host_ip == "127.0.0.1")] | length == 1)
+' <<< "$model" >/dev/null
 
 umask 077
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=PilotFixtureRoot \
@@ -46,17 +52,35 @@ serve_origin() {
     origin=$("${run[@]}" -d --entrypoint openssl "$image" s_server -accept 127.0.0.1:443 \
         -cert "/certs/$1.crt" -key "/certs/$1.key" -tls1_3 -www -quiet)
 }
-serve_origin "$TRUTHGATE_PILOT_HOST"
-proxy=$("${run[@]}" -d -e TRUTHGATE_PILOT_HOST -v "$root/docker/hybrid-admin/haproxy.cfg:/pilot.cfg:ro" \
-    "$image" haproxy -f /pilot.cfg)
-
-probe() {
-    local group=$1 host=$2
+request() {
+    local port=$1 server_name=$2 group=$3 host=$4
     printf 'GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n' "$host" |
-        "${run[@]}" --rm -i --entrypoint openssl "$image" s_client -connect 127.0.0.1:8443 \
-            -servername "$TRUTHGATE_PILOT_HOST" -verify_hostname "$TRUTHGATE_PILOT_HOST" \
+        "${run[@]}" --rm -i --entrypoint timeout "$image" 4 openssl s_client -connect "127.0.0.1:$port" \
+            -servername "$server_name" -verify_hostname "$server_name" \
             -CAfile /certs/origin-ca.pem -verify_return_error -tls1_3 -groups "$group" -brief -ign_eof
 }
+probe() {
+    request 8443 "$TRUTHGATE_PILOT_HOST" "$1" "$2"
+}
+wait_for_trusted_http() {
+    local port=$1 name=$2 log=$3
+    for attempt in $(seq 1 10); do
+        if request "$port" "$name" X25519MLKEM768 "$name" > "$log" 2>&1 &&
+            grep -q 'Verification: OK' "$log" && grep -Eq 'HTTP/1.[01] 200' "$log"; then
+            return 0
+        fi
+        sleep .2
+    done
+    echo "No trusted HTTP response from $name on port $port" >&2
+    head -30 "$log" >&2
+    return 1
+}
+
+serve_origin "$TRUTHGATE_PILOT_HOST"
+wait_for_trusted_http 443 "$TRUTHGATE_PILOT_HOST" "$fixture/initial-origin.log"
+proxy=$("${run[@]}" -d --restart "$restart" -e TRUTHGATE_PILOT_HOST -v "$root/docker/hybrid-admin/haproxy.cfg:/pilot.cfg:ro" \
+    "$image" haproxy -f /pilot.cfg)
+
 check() {
     local pattern=$1 file=$2
     if ! grep -Eq "$pattern" "$file"; then
@@ -66,9 +90,7 @@ check() {
     fi
 }
 
-probe X25519MLKEM768 "$TRUTHGATE_PILOT_HOST:8443" > "$fixture/hybrid.log" 2>&1
-check 'HTTP/1.[01] 200' "$fixture/hybrid.log"
-check 'Verification: OK' "$fixture/hybrid.log"
+wait_for_trusted_http 8443 "$TRUTHGATE_PILOT_HOST" "$fixture/hybrid.log"
 check 'Negotiated TLS1.3 group: X25519MLKEM768' "$fixture/hybrid.log"
 probe X25519 "$TRUTHGATE_PILOT_HOST" > "$fixture/classical.log" 2>&1
 check 'HTTP/1.[01] 200' "$fixture/classical.log"
@@ -77,7 +99,7 @@ probe X25519MLKEM768 wrong.fixture.test > "$fixture/foreign.log" 2>&1
 check 'HTTP/1.[01] 403' "$fixture/foreign.log"
 
 reject_handshake() {
-    if "${run[@]}" --rm --entrypoint openssl "$image" s_client -connect 127.0.0.1:8443 \
+    if "${run[@]}" --rm --entrypoint timeout "$image" 4 openssl s_client -connect 127.0.0.1:8443 \
         -servername "$TRUTHGATE_PILOT_HOST" -verify_return_error "$@" </dev/null >/dev/null 2>&1; then
         echo "An incompatible handshake was accepted: $*" >&2
         return 1
@@ -89,8 +111,24 @@ reject_handshake -tls1_3 -verify_hostname "$TRUTHGATE_PILOT_HOST"
 
 docker rm -f "$origin" >/dev/null
 serve_origin wrong.fixture.test
+wait_for_trusted_http 443 wrong.fixture.test "$fixture/wrong-origin-direct.log"
+check 'Verified peername: wrong.fixture.test' "$fixture/wrong-origin-direct.log"
 probe X25519MLKEM768 "$TRUTHGATE_PILOT_HOST" > "$fixture/wrong-origin.log" 2>&1
 check 'HTTP/1.[01] 503' "$fixture/wrong-origin.log"
+docker rm -f "$origin" >/dev/null
+serve_origin "$TRUTHGATE_PILOT_HOST"
+wait_for_trusted_http 443 "$TRUTHGATE_PILOT_HOST" "$fixture/restored-origin.log"
+wait_for_trusted_http 8443 "$TRUTHGATE_PILOT_HOST" "$fixture/restored-proxy.log"
+
+# Docker only activates its restart policy after a successful startup window.
+sleep 10
+docker exec "$proxy" sh -c 'kill -TERM 1'
+for attempt in $(seq 1 10); do
+    if [[ $(docker inspect --format '{{.RestartCount}}' "$proxy") -gt 0 ]]; then break; fi
+    sleep .3
+done
+test "$(docker inspect --format '{{.RestartCount}}' "$proxy")" -gt 0
+wait_for_trusted_http 8443 "$TRUTHGATE_PILOT_HOST" "$fixture/restarted-proxy.log"
 docker logs "$proxy" > "$fixture/proxy.log" 2>&1
 check 'status=200 .*group=X25519MLKEM768 .*origin_group=X25519MLKEM768' "$fixture/proxy.log"
-printf '%s\n' 'PASS: stock defaults, client hybrid and classical negotiation, hybrid origin, Host restriction and origin hostname verification'
+printf '%s\n' 'PASS: stock defaults, client hybrid and classical negotiation, hybrid origin, Host restriction and origin hostname rejection and recovery, and engine restart policy'
