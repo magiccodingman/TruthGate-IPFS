@@ -35,12 +35,19 @@ namespace TruthGate_Web.Configuration
             TimeSpan renewalWindow)
         {
             var inspection = Inspect(bundle?.Certificate, host, now, renewalWindow);
-            if (inspection.CanServe && bundle is not null && !bundle.HasCompleteChain)
+            if (!inspection.CanServe || bundle is null) return inspection;
+            if (bundle.IssuerValidity is not { } issuer)
                 return inspection with
                 {
                     State = CertificateState.IncompleteChain,
                     Detail = "The stored certificate is missing a complete issuer chain."
                 };
+            if (now < issuer.NotBefore)
+                return inspection with { State = CertificateState.NotYetValid, Detail = "An intermediate issuer is not valid yet." };
+            if (now >= issuer.NotAfter)
+                return inspection with { State = CertificateState.Expired, Detail = "An intermediate issuer has expired." };
+            if (issuer.NotAfter - now <= renewalWindow && inspection.State == CertificateState.Fresh)
+                return inspection with { State = CertificateState.RenewalDue, Detail = "An intermediate issuer should be renewed." };
             return inspection;
         }
 

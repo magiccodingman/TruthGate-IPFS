@@ -23,6 +23,25 @@ public sealed class CertificateChainTests : IDisposable
     private readonly TlsTestDirectory _files = new();
 
     [Fact]
+    public void CachedIssuerValidityTransitionsEvenWhenLeafRemainsValid()
+    {
+        const string host = "issuer-window.example";
+        using var material = TestCertificateChain.Create(host, daysRemaining: 250, includeRoot: false,
+            issuerDaysRemaining: 150, allowLeafBeyondIssuer: true);
+        var expiry = new DateTimeOffset(material.Intermediate.NotAfter.ToUniversalTime());
+        var begins = new DateTimeOffset(material.Intermediate.NotBefore.ToUniversalTime());
+        var window = TimeSpan.FromDays(14);
+        Assert.Equal(CertificateState.NotYetValid,
+            CertificateInspector.InspectBundle(material.Bundle, host, begins.AddMinutes(-1), window).State);
+        Assert.Equal(CertificateState.Fresh,
+            CertificateInspector.InspectBundle(material.Bundle, host, expiry.AddDays(-20), window).State);
+        Assert.Equal(CertificateState.RenewalDue,
+            CertificateInspector.InspectBundle(material.Bundle, host, expiry.AddDays(-1), window).State);
+        Assert.Equal(CertificateState.Expired,
+            CertificateInspector.InspectBundle(material.Bundle, host, expiry, window).State);
+    }
+
+    [Fact]
     public async Task CertesBundle_PreservesBothIssuersAndPrivateKeyThroughFileStore()
     {
         using var chain = TestCertificateChain.Create("site.example");
@@ -259,7 +278,8 @@ internal sealed class TestCertificateChain : IDisposable
     public required X509Certificate2 Intermediate { get; init; }
     public required CertificateBundle Bundle { get; init; }
 
-    public static TestCertificateChain Create(string host, int daysRemaining = 90, bool includeRoot = true)
+    public static TestCertificateChain Create(string host, int daysRemaining = 90, bool includeRoot = true,
+        int issuerDaysRemaining = 180, bool allowLeafBeyondIssuer = false)
     {
         var now = DateTimeOffset.UtcNow;
         var unique = Guid.NewGuid().ToString("N");
@@ -267,7 +287,7 @@ internal sealed class TestCertificateChain : IDisposable
         using var root = Request($"root-{unique}", rootKey, ca: true).CreateSelfSigned(now.AddDays(-1), now.AddDays(365));
         using var intermediateKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         using var intermediatePublic = Request($"issuer-{unique}", intermediateKey, ca: true)
-            .Create(root, now.AddDays(-1), now.AddDays(180), RandomNumberGenerator.GetBytes(16));
+            .Create(root, allowLeafBeyondIssuer ? now.AddDays(1) : now.AddDays(-1), now.AddDays(issuerDaysRemaining), RandomNumberGenerator.GetBytes(16));
         using var intermediate = intermediatePublic.CopyWithPrivateKey(intermediateKey);
         using var leafKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var leafRequest = Request(host, leafKey, ca: false);
@@ -275,7 +295,10 @@ internal sealed class TestCertificateChain : IDisposable
         san.AddDnsName(host);
         leafRequest.CertificateExtensions.Add(san.Build());
         leafRequest.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new("1.3.6.1.5.5.7.3.1") }, false));
-        using var leafPublic = leafRequest.Create(intermediate, now.AddMinutes(-5), now.AddDays(daysRemaining), RandomNumberGenerator.GetBytes(16));
+        using var leafPublic = allowLeafBeyondIssuer
+            ? leafRequest.Create(intermediate.SubjectName, X509SignatureGenerator.CreateForECDsa(intermediateKey),
+                now.AddMinutes(-5), now.AddDays(daysRemaining), RandomNumberGenerator.GetBytes(16))
+            : leafRequest.Create(intermediate, now.AddMinutes(-5), now.AddDays(daysRemaining), RandomNumberGenerator.GetBytes(16));
         var pem = string.Join('\n', leafPublic.ExportCertificatePem(), intermediatePublic.ExportCertificatePem());
         if (includeRoot)
             pem += "\n" + root.ExportCertificatePem();
