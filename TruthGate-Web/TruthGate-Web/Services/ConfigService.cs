@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using TruthGate_Web.Models;
+using TruthGate_Web.Utils;
 
 namespace TruthGate_Web.Services
 {
@@ -77,6 +78,8 @@ namespace TruthGate_Web.Services
 
     public sealed class ConfigService : IConfigService, IConfigVersionSource, IHostedService
     {
+        // Retained solely to retire the old shared bootstrap credential from existing files.
+        internal const string RetiredAdminHash = "/EUxvODjrpkTKnal6nVEAh2m+52H4OgXGEBLcE3xilcgZ8gbeE5ay/CfzYr9PCJ0";
         private const string EnvVarName = "TRUTHGATE_CONFIG_PATH";
         private readonly ILogger<ConfigService> _logger;
         private readonly SemaphoreSlim _mutex = new(1, 1);
@@ -143,16 +146,33 @@ namespace TruthGate_Web.Services
                 }
                 else
                 {
-                    _logger.LogInformation("Config file not found at '{Path}'. Starting with a new config in memory.", path);
+                    _logger.LogInformation("Config file not found at '{Path}'. Starting with a new config.", path);
                     config = new Config();
                 }
 
-                _ = config.Users;
+                var password = Environment.GetEnvironmentVariable(Config.BootstrapAdminPasswordEnvironmentVariable);
+                var credentialsChanged = InitializeAccounts(config, password);
+                if (config.Users.Count == 0)
+                    _logger.LogWarning("No portal accounts are configured. Set {Variable} for one startup to provision an administrator.",
+                        Config.BootstrapAdminPasswordEnvironmentVariable);
                 var snapshot = new Snapshot((_snapshot?.Version ?? 0) + 1, Serialize(config));
+                if (credentialsChanged)
+                    await _persistence.WriteAsync(path, snapshot.Json, cancellationToken).ConfigureAwait(false);
                 Volatile.Write(ref _configPath, path);
                 Volatile.Write(ref _snapshot, snapshot);
+                RetireGeneratedPassword(config);
             }
             finally { _mutex.Release(); }
+        }
+
+        internal static bool InitializeAccounts(Config config, string? bootstrapPassword)
+        {
+            var users = config.Users;
+            var removed = users.RemoveAll(user => string.Equals(user.PasswordHashed, RetiredAdminHash, StringComparison.Ordinal));
+            if (users.Count > 0 || string.IsNullOrWhiteSpace(bootstrapPassword)) return removed > 0;
+
+            users.Add(new UserAccount { UserName = "admin", PasswordHashed = StringHasher.HashString(bootstrapPassword) });
+            return true;
         }
 
         public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
@@ -170,6 +190,7 @@ namespace TruthGate_Web.Services
                 var next = new Snapshot(CurrentSnapshot.Version + 1, Serialize(newConfig));
                 await _persistence.WriteAsync(ConfigPath, next.Json, ct).ConfigureAwait(false);
                 Volatile.Write(ref _snapshot, next);
+                RetireGeneratedPassword(Deserialize(next.Json));
             }
             finally { _mutex.Release(); }
         }
@@ -186,8 +207,34 @@ namespace TruthGate_Web.Services
                 var next = new Snapshot(current.Version + 1, Serialize(working));
                 await _persistence.WriteAsync(ConfigPath, next.Json, ct).ConfigureAwait(false);
                 Volatile.Write(ref _snapshot, next);
+                RetireGeneratedPassword(working);
             }
             finally { _mutex.Release(); }
+        }
+
+        private void RetireGeneratedPassword(Config config)
+        {
+            var state = Environment.GetEnvironmentVariable("TRUTHGATE_STATE_PATH");
+            if (string.IsNullOrWhiteSpace(state)) return;
+            try { RetireGeneratedPassword(config, Path.Combine(state, "bootstrap-admin-password")); }
+            catch (IOException) { _logger.LogWarning("Could not remove the retired bootstrap credential file."); }
+            catch (UnauthorizedAccessException) { _logger.LogWarning("Could not remove the retired bootstrap credential file."); }
+        }
+
+        internal static void RetireGeneratedPassword(Config config, string file)
+        {
+            if (!File.Exists(file)) return;
+            var password = File.ReadAllText(file);
+            foreach (var user in config.Users.Where(user => user.UserName == "admin"))
+            {
+                try
+                {
+                    if (StringHasher.VerifyHash(password, user.PasswordHashed)) return;
+                }
+                catch (FormatException) { }
+                catch (ArgumentException) { }
+            }
+            File.Delete(file);
         }
 
         private byte[] Serialize(Config config)

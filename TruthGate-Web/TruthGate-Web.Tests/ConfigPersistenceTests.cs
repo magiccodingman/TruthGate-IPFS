@@ -10,6 +10,44 @@ public sealed class ConfigPersistenceTests : IDisposable
 {
     private readonly string _directory = Path.Combine(Path.GetTempPath(), $"truthgate-config-tests-{Guid.NewGuid():N}");
 
+    [Fact]
+    public void BootstrapRequiresAnExplicitSecretAndNeverOverwritesAnExistingAccount()
+    {
+        var fresh = new Config();
+        Assert.False(ConfigService.InitializeAccounts(fresh, null));
+        Assert.Empty(fresh.Users);
+        Assert.True(ConfigService.InitializeAccounts(fresh, "fixture-first-credential"));
+        var admin = Assert.Single(fresh.Users);
+        Assert.Equal("admin", admin.UserName);
+        Assert.True(TruthGate_Web.Utils.StringHasher.VerifyHash("fixture-first-credential", admin.PasswordHashed));
+        Assert.False(ConfigService.InitializeAccounts(fresh, "unrelated-recovery-credential"));
+        Assert.Same(admin, Assert.Single(fresh.Users));
+
+        var legacy = new Config { Users = [new UserAccount { UserName = "operator", PasswordHashed = "existing" }] };
+        Assert.False(ConfigService.InitializeAccounts(legacy, "unused-recovery-credential"));
+        Assert.Equal("operator", Assert.Single(legacy.Users).UserName);
+        legacy.Users.Add(new UserAccount { UserName = "admin", PasswordHashed = ConfigService.RetiredAdminHash });
+        Assert.True(ConfigService.InitializeAccounts(legacy, null));
+        Assert.Equal("operator", Assert.Single(legacy.Users).UserName);
+    }
+
+    [Fact]
+    public void GeneratedCredentialRemainsRetrievableUntilPasswordRotation()
+    {
+        Directory.CreateDirectory(_directory);
+        var path = Path.Combine(_directory, "bootstrap-admin-password");
+        const string credential = "synthetic-generated-credential";
+        File.WriteAllText(path, credential);
+        var config = new Config();
+        ConfigService.InitializeAccounts(config, credential);
+        var reloaded = JsonSerializer.Deserialize<Config>(JsonSerializer.Serialize(config))!;
+        ConfigService.RetireGeneratedPassword(reloaded, path);
+        Assert.Equal(credential, File.ReadAllText(path));
+        reloaded.Users[0].PasswordHashed = TruthGate_Web.Utils.StringHasher.HashString("rotated");
+        ConfigService.RetireGeneratedPassword(reloaded, path);
+        Assert.False(File.Exists(path));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
