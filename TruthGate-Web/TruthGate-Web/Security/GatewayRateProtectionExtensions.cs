@@ -6,13 +6,20 @@ namespace TruthGate_Web.Security;
 
 public static class GatewayRateProtectionExtensions
 {
-    // Routing, cookie authentication, and UseApiKeyAuthentication must precede this middleware.
+    // Routing, cookie authentication, and host policy must precede this middleware.
     public static IApplicationBuilder UseGatewayRateProtection(this IApplicationBuilder app)
         => app.Use(async (context, next) =>
         {
             var service = context.RequestServices.GetRequiredService<IRateLimiterService>();
             var limiter = (RateLimiterService)service;
             var options = context.RequestServices.GetRequiredService<IOptions<RateLimiterOptions>>().Value.Gateway;
+            // IsBanned accounts for exact and prefix whitelists before any password-hash work.
+            if (service.IsBanned(context))
+            {
+                await Deny(context);
+                return;
+            }
+
             var credential = ApiKeyAuthentication.Authenticate(context);
             var ip = IpUtils.GetClientIpString(context);
 

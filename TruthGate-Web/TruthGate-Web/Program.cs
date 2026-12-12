@@ -233,7 +233,6 @@ app.UseStandardErrorPipeline();
 app.UseRouting();
 app.UseCors(); // Only explicitly annotated public metadata endpoints enable cross-origin reads.
 app.UseAuthentication();
-app.UseApiKeyAuthentication();
 app.UseManagementBoundary();
 app.UseGatewayRateProtection();
 app.UseTruthGateRateLimiter();
