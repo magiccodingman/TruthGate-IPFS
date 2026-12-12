@@ -5,7 +5,6 @@ using TruthGate_Web.Models;
 using TruthGate_Web.Services;
 using TruthGate_Web.Security;
 using Microsoft.AspNetCore.Components.Authorization;
-using System.Net;
 
 namespace TruthGate_Web.Extensions
 {
@@ -17,12 +16,12 @@ namespace TruthGate_Web.Extensions
         {
             services.AddHttpClient();
             services.AddHttpClient("TruthGate.Kubo", client => client.Timeout = TimeSpan.FromHours(2))
-                .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false });
+                .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false });
             services.AddHttpClient("TruthGate.Gateway", client => client.Timeout = TimeSpan.FromHours(2))
                 .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
                 {
                     AllowAutoRedirect = false,
-                    AutomaticDecompression = DecompressionMethods.All
+                    UseCookies = false
                 });
             services.AddMemoryCache();
             services.AddOptions<GatewaySecurityOptions>().Bind(config.GetSection("Gateway"))

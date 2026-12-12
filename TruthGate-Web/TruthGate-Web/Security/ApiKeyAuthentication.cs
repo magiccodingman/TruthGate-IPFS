@@ -55,13 +55,6 @@ public static class ApiKeyAuthentication
         return result;
     }
 
-    public static IApplicationBuilder UseApiKeyAuthentication(this IApplicationBuilder app)
-        => app.Use(async (context, next) =>
-        {
-            Authenticate(context);
-            await next();
-        });
-
     private static bool VerifyStoredKey(string key, string hash)
     {
         try { return StringHasher.VerifyHash(key, hash); }

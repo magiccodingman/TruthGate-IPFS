@@ -395,9 +395,11 @@ namespace TruthGate_Web.Utils
             await using var s = await res.Content.ReadAsStreamAsync(ct);
             using var doc = await JsonDocument.ParseAsync(s, cancellationToken: ct);
 
-            return doc.RootElement.TryGetProperty("Hash", out var hashEl)
-                ? hashEl.GetString()
-                : null;
+            if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+                !doc.RootElement.TryGetProperty("Hash", out var hashEl) || hashEl.ValueKind != JsonValueKind.String ||
+                string.IsNullOrWhiteSpace(hashEl.GetString()))
+                throw new InvalidDataException("Kubo returned a successful files/stat response without a hash.");
+            return hashEl.GetString();
         }
 
 

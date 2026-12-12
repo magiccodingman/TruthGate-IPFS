@@ -12,12 +12,13 @@ namespace TruthGate_Web.Configuration;
 public sealed class CertificateBundle : IDisposable
 {
     private readonly Lazy<SslStreamCertificateContext> _context;
-    private readonly Lazy<bool> _hasCompleteChain;
+    private readonly Lazy<(DateTimeOffset NotBefore, DateTimeOffset NotAfter)?> _issuerValidity;
 
     public X509Certificate2 Certificate { get; }
     public IReadOnlyList<X509Certificate2> Issuers { get; }
     public SslStreamCertificateContext Context => _context.Value;
-    public bool HasCompleteChain => _hasCompleteChain.Value;
+    public bool HasCompleteChain => _issuerValidity.Value.HasValue;
+    internal (DateTimeOffset NotBefore, DateTimeOffset NotAfter)? IssuerValidity => _issuerValidity.Value;
 
     public CertificateBundle(X509Certificate2 certificate, IEnumerable<X509Certificate2>? issuers = null)
     {
@@ -29,7 +30,7 @@ public sealed class CertificateBundle : IDisposable
             .ToArray());
         _context = new Lazy<SslStreamCertificateContext>(() =>
             SslStreamCertificateContext.Create(Certificate, IssuerCollection(), offline: true));
-        _hasCompleteChain = new Lazy<bool>(CheckChainCompleteness);
+        _issuerValidity = new Lazy<(DateTimeOffset, DateTimeOffset)?>(GetIssuerValidity);
     }
 
     public static CertificateBundle FromPkcs12(ReadOnlySpan<byte> bytes)
@@ -64,22 +65,41 @@ public sealed class CertificateBundle : IDisposable
 
     private X509Certificate2Collection IssuerCollection() => new(Issuers.ToArray());
 
-    private bool CheckChainCompleteness()
+    private (DateTimeOffset NotBefore, DateTimeOffset NotAfter)? GetIssuerValidity()
     {
         using var chain = new X509Chain();
         chain.ChainPolicy.ExtraStore.AddRange(IssuerCollection());
         chain.ChainPolicy.DisableCertificateDownloads = true;
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-        chain.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority;
+        chain.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority |
+            X509VerificationFlags.IgnoreNotTimeValid;
         _ = chain.Build(Certificate);
         // ACME chains normally omit their root, and staging/private roots need
         // not exist in this machine's trust store. An unknown root above supplied
         // issuers is acceptable; a non-self-signed leaf without its issuer is not.
         const X509ChainStatusFlags invalid = X509ChainStatusFlags.NotSignatureValid | X509ChainStatusFlags.InvalidBasicConstraints |
             X509ChainStatusFlags.Cyclic;
-        return chain.ChainStatus.All(status => (status.Status & invalid) == 0) &&
-            (chain.ChainElements.Count > 1 ||
-             !chain.ChainStatus.Any(status => status.Status.HasFlag(X509ChainStatusFlags.PartialChain)));
+        if (chain.ChainStatus.Any(status => (status.Status & invalid) != 0) ||
+            (chain.ChainElements.Count <= 1 &&
+             chain.ChainStatus.Any(status => status.Status.HasFlag(X509ChainStatusFlags.PartialChain))))
+            return null;
+
+        // Cache the validity bounds, not the validity decision. Each selection uses
+        // the provider's current clock, without rebuilding a chain on each handshake.
+        var notBefore = DateTimeOffset.MinValue;
+        var notAfter = DateTimeOffset.MaxValue;
+        for (var i = 1; i < chain.ChainElements.Count; i++)
+        {
+            var issuer = chain.ChainElements[i].Certificate;
+            if (i == chain.ChainElements.Count - 1 &&
+                issuer.SubjectName.RawData.AsSpan().SequenceEqual(issuer.IssuerName.RawData))
+                break; // Trust-anchor time policy belongs to the client.
+            var issuerStart = new DateTimeOffset(issuer.NotBefore.ToUniversalTime());
+            var issuerEnd = new DateTimeOffset(issuer.NotAfter.ToUniversalTime());
+            if (issuerStart > notBefore) notBefore = issuerStart;
+            if (issuerEnd < notAfter) notAfter = issuerEnd;
+        }
+        return (notBefore, notAfter);
     }
 
     public void Dispose()

@@ -193,22 +193,13 @@ Watch the first startup:
 docker compose logs -f truthgate
 ```
 
-The log prints:
+Retrieve the generated administrator password from the protected state file in a private operator terminal:
 
-```text
-First-run administrator account: admin
-First-run administrator password: <generated value>
+```bash
+docker compose exec -T truthgate cat /data/truthgate/state/bootstrap-admin-password
 ```
 
-Open `https://YOUR_SERVER_IP`, accept the temporary self-signed fallback certificate, sign in, and change the password.
-
-The bootstrap password is also retained temporarily at:
-
-```text
-data/truthgate/state/bootstrap-admin-password
-```
-
-It is removed after the persistent TruthGate configuration exists.
+Open `https://YOUR_SERVER_IP`, verify the temporary self-signed certificate through a trusted channel, sign in as `admin`, and change the password. The protected file survives a restart and is removed after the generated password is rotated.
 
 Check the container and Kubo state:
 

@@ -62,6 +62,7 @@ internal sealed class PublishingKubo : HttpMessageHandler, IHttpClientFactory
     public Dictionary<string, string> Keys { get; } = new(StringComparer.Ordinal);
     public List<Request> Requests { get; } = [];
     public List<string> Published { get; } = [];
+    public Func<Request, HttpResponseMessage?>? Respond { get; set; }
     public Func<Request, string?>? Fail { get; set; }
     public string ResolvedCid { get; set; } = "pointer1";
     private readonly Dictionary<string, string> _rootCids = new(StringComparer.Ordinal);
@@ -122,6 +123,7 @@ internal sealed class PublishingKubo : HttpMessageHandler, IHttpClientFactory
         var command = request.RequestUri.AbsolutePath;
         var observed = new Request(command, args);
         Requests.Add(observed);
+        if (Respond?.Invoke(observed) is { } response) return response;
         var failure = Fail?.Invoke(observed);
         if (failure is not null) return Error(failure);
         string Arg(int index = 0) => args.Length > index ? args[index] : "";

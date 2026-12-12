@@ -20,7 +20,7 @@ Changing a password or removing/recreating an account invalidates its old cookie
 
 ### Persist and inspect publication jobs
 
-Publication acceptance now means that the journal was written to persistent storage. By default journals live in `state/publications` beside the active configuration file. Keep this directory on the same persistent appliance volume as the configuration. An optional `Publishing__StorePath` overrides it. Do not point multiple independently running workers at the same journal directory.
+Publication acceptance now means that the journal was written to persistent storage. By default journals live in `state/publications` beside the active configuration file. Keep this directory on the same persistent appliance volume as the configuration. An optional `Publishing__StorePath` overrides it. Do not point multiple independently running workers at the same journal directory. The journal flushes each file to disk before atomically renaming it. It does not synchronize the parent directory entry, so the process-crash evidence does not guarantee recovery after power loss or storage failure. The single running appliance owns the journal directory. Stop it before repairing a journal on disk.
 
 Defaults:
 

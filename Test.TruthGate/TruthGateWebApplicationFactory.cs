@@ -87,7 +87,6 @@ public sealed class TruthGateWebApplicationFactory : IDisposable
                 // Keep the same relative ordering as the production entry point.
                 app.UseRouting();
                 app.UseAuthentication();
-                app.UseApiKeyAuthentication();
                 app.UseGatewayRateProtection();
                 app.UseTruthGateRateLimiter();
                 app.UseEndpoints(endpoints =>

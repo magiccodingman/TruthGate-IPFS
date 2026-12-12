@@ -8,63 +8,37 @@ namespace TruthGate_Web.Utils
 {
     public static class DomainHelpers
     {
-        /// <summary>
-        /// Returns the MFS folder for the mapped domain, or null if the current host is not mapped.
-        /// Uses the persisted site leaf, so renaming a host preserves its published content.
-        /// </summary>
-        public static string? GetMappedDomain(HttpContext ctx)
+        private static readonly object MappingItem = new();
+        private sealed record RequestMapping(string? Path, string? Redirect);
+
+        /// <summary>Returns the mapped domain's persisted site path, if any.</summary>
+        public static string? GetMappedDomain(HttpContext ctx) => ResolveMapping(ctx)?.Path;
+
+        public static string? GetRedirectUrl(HttpContext ctx) => ResolveMapping(ctx)?.Redirect;
+
+        private static RequestMapping? ResolveMapping(HttpContext ctx)
         {
-            var configSvc = ctx.RequestServices.GetRequiredService<IConfigService>();
-            var configuration = ctx.RequestServices.GetRequiredService<IConfiguration>();
-
-            var hostToMatch = GetEffectiveHost(ctx);
-            if (string.IsNullOrWhiteSpace(hostToMatch)) return null;
-
-            // If it's an IP address request, skip mapping
-            if (IPAddress.TryParse(hostToMatch, out _)) return null;
-
-            var cfg = configSvc.Get();
-            if (cfg?.Domains == null || cfg.Domains.Count == 0) return null;
-
-            // 1) Exact domain mapping first
-            var direct = cfg.Domains.FirstOrDefault(d =>
-                !string.IsNullOrWhiteSpace(d?.Domain) &&
-                string.Equals(NormalizeHost(d.Domain), hostToMatch, StringComparison.Ordinal));
-
-            if (direct is not null)
-            {
-                return GetSiteMfsPath(direct, configuration);
-            }
-
-            // 2) Wildcard IPNS mapping -> **emulate the domain's SITE folder**, not TGP
-            var wc = NormalizeHost(cfg.IpnsWildCardSubDomain?.WildCardSubDomain);
-            if (!string.IsNullOrWhiteSpace(wc))
-            {
-                var maybeSitePath = TryResolveWildcardToSitePath(cfg, hostToMatch, wc, configuration);
-                if (!string.IsNullOrWhiteSpace(maybeSitePath))
-                    return maybeSitePath;
-            }
-
-            return null;
+            if (ctx.Items.TryGetValue(MappingItem, out var cached)) return (RequestMapping?)cached;
+            var mapping = ReadMapping(ctx);
+            ctx.Items[MappingItem] = mapping;
+            return mapping;
         }
 
-        public static string? GetRedirectUrl(HttpContext ctx)
+        private static RequestMapping? ReadMapping(HttpContext ctx)
         {
-            var configSvc = ctx.RequestServices.GetRequiredService<IConfigService>();
+            var host = GetEffectiveHost(ctx);
+            if (string.IsNullOrWhiteSpace(host) || IPAddress.TryParse(host, out _)) return null;
+            var config = ctx.RequestServices.GetRequiredService<IConfigService>().Get();
+            if (config.Domains is not { Count: > 0 }) return null;
 
-            var hostToMatch = GetEffectiveHost(ctx);
-            if (string.IsNullOrWhiteSpace(hostToMatch)) return null;
-            if (IPAddress.TryParse(hostToMatch, out _)) return null;
+            var settings = ctx.RequestServices.GetRequiredService<IConfiguration>();
+            var direct = config.Domains.FirstOrDefault(domain =>
+                string.Equals(NormalizeHost(domain?.Domain), host, StringComparison.Ordinal));
+            if (direct is not null) return new RequestMapping(GetSiteMfsPath(direct, settings), direct.RedirectUrl);
 
-            var cfg = configSvc.Get();
-            if (cfg?.Domains == null || cfg.Domains.Count == 0) return null;
-
-            // Only exact domain matches can have redirects.
-            var match = cfg.Domains.FirstOrDefault(d =>
-                !string.IsNullOrWhiteSpace(d?.Domain) &&
-                string.Equals(NormalizeHost(d.Domain), hostToMatch, StringComparison.Ordinal));
-
-            return match?.RedirectUrl;
+            var wildcard = NormalizeHost(config.IpnsWildCardSubDomain?.WildCardSubDomain);
+            var path = string.IsNullOrWhiteSpace(wildcard) ? null : TryResolveWildcardToSitePath(config, host, wildcard, settings);
+            return path is null ? null : new RequestMapping(path, null);
         }
 
         // NEW: wildcard -> site path

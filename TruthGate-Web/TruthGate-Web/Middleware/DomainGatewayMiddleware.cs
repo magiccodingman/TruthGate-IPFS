@@ -49,11 +49,8 @@ public static class DomainGatewayMiddleware
                 var (cid, target) = await ResolveTargetAsync(context, mfsPath, clients, cache);
                 if (target is null)
                 {
-                    if (attempt == 0)
-                    {
-                        Invalidate(mfsPath, cid);
+                    if (attempt == 0 && await RootChangedAsync(mfsPath, cid, clients, cache, context.RequestAborted))
                         continue;
-                    }
                     context.Response.StatusCode = StatusCodes.Status404NotFound;
                     context.Response.Headers.CacheControl = "no-cache, max-age=0, must-revalidate";
                     if (!HttpMethods.IsHead(context.Request.Method))
@@ -63,20 +60,20 @@ public static class DomainGatewayMiddleware
                 // Read upstream headers first. A stale response is disposed before any
                 // downstream status, header or body is committed; streaming remains intact.
                 using var response = await IpfsGateway.OpenResponseAsync(context, target, clients);
-                if (attempt == 0 && (int)response.StatusCode is 400 or 404 or 410)
-                {
-                    Invalidate(mfsPath, cid);
+                if (attempt == 0 && (int)response.StatusCode is 400 or 404 or 410 &&
+                    await RootChangedAsync(mfsPath, cid, clients, cache, context.RequestAborted))
                     continue;
-                }
                 await IpfsGateway.WriteResponseAsync(context, response, isStaticUrl: false, mappedCid: cid);
                 return;
             }
         });
 
-    private static void Invalidate(string mfsPath, string? cid)
+    private static async Task<bool> RootChangedAsync(string mfsPath, string? cid, IHttpClientFactory clients,
+        IMemoryCache cache, CancellationToken ct)
     {
-        if (cid is not null) IpfsCacheIndex.InvalidateCid(cid);
         IpfsCacheIndex.InvalidateMfs(mfsPath);
+        var refreshed = await IpfsGateway.ResolveMfsFolderToCidCachedAsync(mfsPath, clients, cache, CacheTtl, ct);
+        return !string.Equals(refreshed, cid, StringComparison.Ordinal);
     }
 
     private static async Task<(string? Cid, string? Target)> ResolveTargetAsync(
